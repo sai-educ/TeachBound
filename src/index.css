@@ -1,30 +1,240 @@
-/* src/index.css */
+/* src/index.css
+ *
+ * Global foundations: design tokens, the light and dark themes, and the few
+ * element resets the whole app shares. Component styles live next to their
+ * components and only ever read these variables.
+ */
+
+:root {
+  --tb-font: 'Open Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+
+  /* Cool slate neutrals with a single teal accent. */
+  --tb-bg: #eef2f6;
+  --tb-surface: #ffffff;
+  --tb-surface-raised: #ffffff;
+  --tb-surface-sunken: #f5f7fa;
+  --tb-hover: #eef2f6;
+  --tb-pressed: #e2e8f0;
+  --tb-border: #e2e8f0;
+  --tb-border-strong: #cbd5e1;
+  --tb-text: #0f172a;
+  --tb-text-muted: #475569;
+  --tb-text-faint: #64748b;
+
+  --tb-accent: #0f766e;
+  --tb-accent-hover: #115e59;
+  --tb-accent-soft: #d5f5f0;
+  --tb-accent-soft-text: #0b4f4a;
+  --tb-on-accent: #ffffff;
+
+  --tb-danger: #b42318;
+  --tb-danger-soft: #fde8e6;
+  --tb-success: #0f766e;
+
+  /* Shadows carry the slate hue rather than plain black. */
+  --tb-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --tb-shadow-md: 0 8px 24px -8px rgba(15, 23, 42, 0.22), 0 2px 6px rgba(15, 23, 42, 0.06);
+  --tb-shadow-lg: 0 22px 48px -14px rgba(15, 23, 42, 0.32), 0 4px 12px rgba(15, 23, 42, 0.08);
+
+  --tb-radius-sm: 6px;
+  --tb-radius: 10px;
+  --tb-radius-lg: 14px;
+  --tb-radius-pill: 999px;
+
+  --tb-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --tb-fast: 120ms;
+  --tb-medium: 200ms;
+
+  /* One stacking scale for the whole app. */
+  --z-board-ui: 10;
+  --z-overlay: 20;
+  --z-top-bar: 30;
+  --z-editor: 40;
+  --z-popover: 50;
+  --z-dialog: 60;
+  --z-toast: 70;
+
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  --tb-bg: #0b1120;
+  --tb-surface: #131c2e;
+  --tb-surface-raised: #1a2540;
+  --tb-surface-sunken: #0f1727;
+  --tb-hover: #1f2b45;
+  --tb-pressed: #2a3856;
+  --tb-border: #25324d;
+  --tb-border-strong: #3a4a6b;
+  --tb-text: #e8edf5;
+  --tb-text-muted: #b3bfd3;
+  --tb-text-faint: #8e9bb3;
+
+  --tb-accent: #2dd4bf;
+  --tb-accent-hover: #5eead4;
+  --tb-accent-soft: #123f3f;
+  --tb-accent-soft-text: #99f6e4;
+  --tb-on-accent: #042f2e;
+
+  --tb-danger: #fca5a5;
+  --tb-danger-soft: #45191b;
+  --tb-success: #2dd4bf;
+
+  --tb-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --tb-shadow-md: 0 8px 24px -8px rgba(0, 0, 0, 0.6), 0 2px 6px rgba(0, 0, 0, 0.3);
+  --tb-shadow-lg: 0 22px 48px -14px rgba(0, 0, 0, 0.7), 0 4px 12px rgba(0, 0, 0, 0.35);
+
+  color-scheme: dark;
+}
+
 html, body, #root {
   height: 100%;
   margin: 0;
   padding: 0;
   overflow: hidden;
+
+  /* Stop iOS/Android rubber-band scroll from dragging the whole board when a
+     stroke runs past the edge of the canvas. */
+  overscroll-behavior: none;
 }
 
 body {
-  font-family: 'Open Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
-    'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
-    sans-serif;
+  font-family: var(--tb-font);
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--tb-text);
+  background-color: var(--tb-bg);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  background-color: #f4f4f4;
+  -webkit-tap-highlight-color: transparent;
 }
 
-code {
-  font-family: 'Open Sans', source-code-pro, Menlo, Monaco, Consolas, 'Courier New',
-    monospace;
-}
-
-* {
+*, *::before, *::after {
   box-sizing: border-box;
 }
 
-/* Ensure Open Sans is used everywhere */
 button, input, textarea, select {
-  font-family: 'Open Sans', Arial, sans-serif;
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+a {
+  color: var(--tb-accent);
+}
+
+kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--tb-border-strong);
+  border-bottom-width: 2px;
+  border-radius: var(--tb-radius-sm);
+  background: var(--tb-surface);
+  color: var(--tb-text-muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* A visible focus ring for keyboard users, on every interactive element. */
+:focus-visible {
+  outline: 2px solid var(--tb-accent);
+  outline-offset: 2px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Small floating control groups that sit on top of the board. */
+.floating-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--tb-border);
+  border-radius: var(--tb-radius-lg);
+  background: var(--tb-surface-raised);
+  box-shadow: var(--tb-shadow-md);
+}
+
+.pill-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 32px;
+  height: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--tb-radius-sm);
+  background: transparent;
+  color: var(--tb-text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  transition: background-color var(--tb-fast) var(--tb-ease), color var(--tb-fast) var(--tb-ease),
+    transform var(--tb-fast) var(--tb-ease);
+}
+
+.pill-button:hover:not(:disabled) {
+  background: var(--tb-hover);
+  color: var(--tb-text);
+}
+
+.pill-button:active:not(:disabled) {
+  background: var(--tb-pressed);
+  transform: scale(0.96);
+}
+
+.pill-button:disabled {
+  opacity: 0.38;
+}
+
+.pill-readout {
+  min-width: 52px;
+}
+
+.pill-divider {
+  width: 1px;
+  height: 18px;
+  margin: 0 3px;
+  background: var(--tb-border);
+}
+
+@media (pointer: coarse) {
+  .pill-button {
+    min-width: 40px;
+    height: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

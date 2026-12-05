@@ -1,0 +1,40 @@
+/* src/TextEditor.css */
+
+.board-text-editor {
+  position: absolute;
+  /* Above the paper and ink, below the floating page and zoom controls. */
+  z-index: 5;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  outline: none;
+  background: transparent;
+  font-family: 'Open Sans', Arial, sans-serif;
+  font-weight: 400;
+  letter-spacing: 0;
+  resize: none;
+  overflow: hidden;
+  transform-origin: 0 0;
+  caret-color: #0f766e;
+  -webkit-text-size-adjust: 100%;
+}
+
+.board-text-editor::placeholder {
+  color: #94a3b8;
+  opacity: 1;
+}
+
+/* Free text keeps its line breaks exactly as typed. */
+.board-text-editor.is-text {
+  white-space: pre;
+  box-shadow: 0 0 0 1px rgba(15, 118, 110, 0.55), 0 0 0 5px rgba(15, 118, 110, 0.1);
+}
+
+/* A note wraps to its own width, the same way it is painted. */
+.board-text-editor.is-sticky {
+  border-radius: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  box-shadow: 0 0 0 2px #0f766e;
+}

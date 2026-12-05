@@ -1,918 +1,894 @@
 // src/App.js
-import React, { useState, useCallback, useRef, useEffect, useMemo } from 'react';
+//
+// The app shell. It owns the document (pages + undo history), the current tool
+// and its settings, and the piece of text being typed; everything else is
+// delegated: Canvas paints and handles the pointer, Toolbar shows the controls.
+
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import './App.css';
 import Toolbar from './Toolbar';
 import Canvas from './Canvas';
+import PageBar from './PageBar';
+import TextEditor from './TextEditor';
+import ShortcutsDialog from './ShortcutsDialog';
+import ShareDialog from './ShareDialog';
+import BoardContextMenu from './BoardContextMenu';
+import { ClassroomTimer, Spotlight } from './TeachingTools';
+import { ToastStack, useToasts } from './ui/Toast';
 import { useCollaboration } from './hooks/useCollaboration';
+import { useCollabSync } from './hooks/useCollabSync';
+import { useBoardPersistence } from './hooks/useBoardPersistence';
+import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
+import { useBoardClipboard } from './hooks/useBoardClipboard';
+import { useReloadNotices } from './hooks/useReloadNotices';
+import { ENABLE_COLLABORATION } from './features';
+import { normalizeBackgroundId, DEFAULT_BOARD_BACKGROUND } from './boardBackgrounds';
+import {
+  boardReducer, createInitialBoard, getCurrentPage, getPageElements, canUndo, canRedo
+} from './board/boardReducer';
+import { loadBoard, serializeBoardFile, parseBoardFile, downloadBlob } from './board/storage';
+import { IMAGE_ACCEPT, isImageFile, readImageFile } from './board/imageImport';
+import { createElementId } from './board/elementId';
+import {
+  PASTE_OFFSET, removeByIds, bringToFront, sendToBack, nudgeElements, setInkColor,
+  setFillColor as setElementFillColor, setNoteColor, setFontSize as setElementFontSize, describeSelection
+} from './board/elementOps';
+import { groupElements, ungroupElements } from './board/groups';
+import { formatTextForList, hasMeaningfulText, listStarter } from './board/textLists';
+import { stickySize, buildStickyElement } from './canvas/geometry';
+import { exportPageAsPNG, exportPagesAsPDF } from './canvas/exportBoard';
+import { loadPreferences, savePreferences } from './preferences';
+import { FEEDBACK_URL, SOURCE_URL, AUTHOR_URL } from './toolbar/toolConfig';
 
-// --- App Name & Slogan ---
-const APP_NAME = "Teach Bound";
-const APP_SUBTITLE = "Digital Whiteboard for Teaching and Learning.";
-const PERSISTED_HISTORY_LIMIT = 30;
+const BACKGROUND_KEY = 'teachbound-board-background';
+const DEFAULT_FONT_SIZE = 16;
+const DEFAULT_STICKY_COLOR = '#FFFACD';
+// Repeated small edits (holding an arrow key, dragging through the colour
+// picker) made this close together count as one undo step.
+const COALESCE_WINDOW_MS = 1000;
+// How large a freshly added image appears on screen, whatever the zoom.
+const MAX_IMAGE_SCREEN_SIZE = 480;
+const MAX_PASTED_TEXT_LENGTH = 5000;
+const BOARD_FILE_ACCEPT = '.json,application/json';
+const LIGHT_CHROME_COLOR = '#ffffff';
+const DARK_CHROME_COLOR = '#131c2e';
+
+const loadInitialBoard = () => {
+  const saved = loadBoard();
+  return saved ? { pages: saved.pages, pageIndex: saved.pageIndex } : createInitialBoard();
+};
+
+const loadBackground = () => {
+  try {
+    return normalizeBackgroundId(localStorage.getItem(BACKGROUND_KEY));
+  } catch (error) {
+    console.error('Could not read the board background:', error);
+    return DEFAULT_BOARD_BACKGROUND;
+  }
+};
+
+const dateStamp = () => new Date().toISOString().slice(0, 10);
+
+const isBoardFile = (file) => /\.json$/i.test(file.name || '') || file.type === 'application/json';
+
+const hasDraggedFiles = (event) => Array.from(event.dataTransfer?.types || []).includes('Files');
 
 function App() {
+  const [board, dispatch] = useReducer(boardReducer, undefined, loadInitialBoard);
+  const page = getCurrentPage(board);
+  const elements = getPageElements(page);
+
   const [selectedTool, setSelectedTool] = useState('pen');
   const [strokeColor, setStrokeColor] = useState('#000000');
   const [fillColor, setFillColor] = useState('transparent');
   const [lineWidth, setLineWidth] = useState(5);
-  const [fontSize, setFontSize] = useState(16);
+  const [fontSize, setFontSize] = useState(DEFAULT_FONT_SIZE);
   const [textListType, setTextListType] = useState('none');
-  const [stickyNoteColor, setStickyNoteColor] = useState('#FFFACD'); // Default yellow
-  const [toolbarDisplayMode, setToolbarDisplayMode] = useState('icons-text'); // Changed from 'icons' to 'icons-text'
+  const [stickyNoteColor, setStickyNoteColor] = useState(DEFAULT_STICKY_COLOR);
+  const [boardBackground, setBoardBackground] = useState(loadBackground);
+  const [preferences, setPreferences] = useState(loadPreferences);
 
-  // Initialize history from localStorage if available
-  const loadFromLocalStorage = () => {
-    try {
-      const saved = localStorage.getItem('teachbound-canvas-data');
-      if (saved) {
-        const data = JSON.parse(saved);
-        if (data.history && Array.isArray(data.history)) {
-          const safeHistory = data.history.length > 0 ? data.history : [[]];
-          const requestedStep = Number.isInteger(data.historyStep) ? data.historyStep : 0;
-          const safeStep = Math.max(0, Math.min(requestedStep, safeHistory.length - 1));
-          return {
-            history: safeHistory,
-            historyStep: safeStep
-          };
-        }
-      }
-    } catch (error) {
-      console.error('Error loading from localStorage:', error);
-    }
-    return { history: [[]], historyStep: 0 };
-  };
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [isTimerVisible, setIsTimerVisible] = useState(false);
+  const [isSpotlightOn, setIsSpotlightOn] = useState(false);
+  const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
+  const [isShareDialogOpen, setIsShareDialogOpen] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  // Where the right-click menu is open, or null. What it lists follows the selection.
+  const [contextMenu, setContextMenu] = useState(null);
+  // Bumped when the board pans or zooms mid-edit, to re-place the text box.
+  const [, setViewTick] = useState(0);
 
-  const initialState = loadFromLocalStorage();
-  const [history, setHistory] = useState(initialState.history);
-  const [historyStep, setHistoryStep] = useState(initialState.historyStep);
-  const [showSaveIndicator, setShowSaveIndicator] = useState(false);
-  const elements = useMemo(() => history[historyStep] || [], [history, historyStep]);
-  const historyStepRef = useRef(initialState.historyStep);
-  const elementsRef = useRef(elements);
+  // The text being typed. It is a draft: it only becomes an element (and an
+  // undo step) when it is committed, so abandoning it leaves no trace.
+  const [draft, setDraftState] = useState(null);
+  const draftRef = useRef(null);
 
   const canvasRef = useRef(null);
+  const imageInputRef = useRef(null);
+  const boardInputRef = useRef(null);
+  const dragDepthRef = useRef(0);
+  const lastActionRef = useRef(null);
+  const latestRef = useRef({});
 
-  const [editingElement, setEditingElement] = useState(null);
-  const [textAreaPosition, setTextAreaPosition] = useState({ x: 0, y: 0 });
-  const textAreaRef = useRef(null);
-  const suppressNextBlurRef = useRef(false);
+  const { toasts, showToast, dismissToast } = useToasts();
 
-  // Clipboard state for copy/paste
-  const [clipboard, setClipboard] = useState([]);
+  // Handlers below are created once and read current values from here, so the
+  // canvas and toolbar are not handed new callbacks on every render.
+  useLayoutEffect(() => {
+    latestRef.current = {
+      board, page, elements, selectedTool, strokeColor, fontSize, textListType, boardBackground, stickyNoteColor
+    };
+  });
 
-  // Image drag state
-  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  /* --------------------------------- document ------------------------------- */
 
-  useEffect(() => {
-    historyStepRef.current = historyStep;
-  }, [historyStep]);
-
-  useEffect(() => {
-    elementsRef.current = elements;
-  }, [elements]);
-
-  const normalizeLineForList = useCallback((line) => {
-    return line.replace(/^\s*(?:[-*•]\s+|\d+\.\s+)/, '');
+  /**
+   * Change the current page's elements. `tag` names a kind of edit: a second
+   * edit with the same tag shortly after the first replaces its undo step.
+   */
+  const applyElements = useCallback((updater, { replace = false, tag = null } = {}) => {
+    const last = lastActionRef.current;
+    const now = Date.now();
+    const isContinuation = Boolean(tag) && last?.tag === tag && now - last.at < COALESCE_WINDOW_MS;
+    lastActionRef.current = tag ? { tag, at: now } : null;
+    dispatch({ type: 'apply', updater, replace: replace || isContinuation });
   }, []);
 
-  const formatTextForListType = useCallback((text, listType) => {
-    const lines = (text || '').split('\n');
-
-    if (listType === 'bullet') {
-      return lines.map(line => `• ${normalizeLineForList(line)}`).join('\n');
-    }
-
-    if (listType === 'numbered') {
-      return lines.map((line, index) => `${index + 1}. ${normalizeLineForList(line)}`).join('\n');
-    }
-
-    return lines.map(line => normalizeLineForList(line)).join('\n');
-  }, [normalizeLineForList]);
-
-  const hasMeaningfulText = useCallback((text) => {
-    return (text || '').split('\n').some(line => normalizeLineForList(line).trim().length > 0);
-  }, [normalizeLineForList]);
-
-  const updateElementsAndHistory = useCallback((newElementsOrUpdater) => {
-    const baseStep = historyStepRef.current;
-    const nextStep = baseStep + 1;
-
-    setHistory((prevHistory) => {
-      const safeStep = prevHistory.length > 0
-        ? Math.max(0, Math.min(baseStep, prevHistory.length - 1))
-        : 0;
-      const currentElementsState = prevHistory[safeStep] || [];
-
-      const updatedElements = typeof newElementsOrUpdater === 'function'
-        ? newElementsOrUpdater(currentElementsState)
-        : newElementsOrUpdater;
-
-      const newHistorySlice = prevHistory.slice(0, safeStep + 1);
-      return [...newHistorySlice, updatedElements];
-    });
-
-    historyStepRef.current = nextStep;
-    setHistoryStep(nextStep);
+  const setDraft = useCallback((next) => {
+    draftRef.current = typeof next === 'function' ? next(draftRef.current) : next;
+    setDraftState(draftRef.current);
   }, []);
 
-  // Collaboration Hook
-  const {
-    isConnected,
-    collabRoomId,
-    setCollabRoomId,
-    emitDraw,
-    emitUpdate,
-    emitDelete,
-    emitClear,
-    emitCursorMove,
-    remoteCursors
-  } = useCollaboration(updateElementsAndHistory, elements);
+  const commitDraft = useCallback(() => {
+    const current = draftRef.current;
+    if (!current) return;
+    setDraft(null);
 
-
-  const handleDrawingOrElementComplete = useCallback((newElement) => {
-    updateElementsAndHistory((prevElements) => {
-      if (newElement.type === 'sticky' && !newElement.text) {
-        setEditingElement({ id: newElement.id, text: newElement.text || "Note..." });
-      }
-      if (newElement.type === 'text' && !newElement.text) {
-        setEditingElement({
-          id: newElement.id,
-          text: newElement.text || "",
-          isText: true,
-          listType: newElement.listType || textListType
-        });
-      }
-      return [...prevElements, newElement];
-    });
-    // Emit to socket
-    emitDraw(newElement);
-  }, [updateElementsAndHistory, emitDraw, textListType]);
-
-  const activateStickyNoteEditing = useCallback((element) => {
-    if (element && element.type === 'sticky') {
-      setEditingElement({ id: element.id, text: element.text });
-      const canvasGlobalRect = canvasRef.current?.getCanvasGlobalRect();
-      if (canvasGlobalRect) {
-        setTextAreaPosition({
-          x: canvasGlobalRect.left + element.x,
-          y: canvasGlobalRect.top + element.y,
-        });
-      }
-      setTimeout(() => {
-        textAreaRef.current?.focus();
-        textAreaRef.current?.select();
-      }, 0);
-    }
-  }, []);
-
-  const positionTextCaret = useCallback((element) => {
-    const textarea = textAreaRef.current;
-    if (!textarea) return;
-
-    const textValue = element?.text || '';
-    const listType = element?.listType || 'none';
-    const isFreshBulletStarter = listType === 'bullet' && textValue === '• ';
-    const isFreshNumberStarter = listType === 'numbered' && textValue === '1. ';
-
-    if (isFreshBulletStarter || isFreshNumberStarter) {
-      const caretPosition = textValue.length;
-      textarea.setSelectionRange(caretPosition, caretPosition);
+    if (current.kind === 'sticky') {
+      applyElements(
+        (list) => list.map((element) => (
+          element.id === current.id && element.text !== current.text ? { ...element, text: current.text } : element
+        )),
+        // A note that was just placed and its first text are one undo step.
+        { replace: current.isNew }
+      );
       return;
     }
 
-    textarea.select();
+    const text = formatTextForList(current.text, current.listType);
+    const isExisting = latestRef.current.elements.some((element) => element.id === current.id);
+    if (!hasMeaningfulText(text)) {
+      if (isExisting) applyElements((list) => removeByIds(list, [current.id]));
+      return;
+    }
+
+    const { color, listType } = current;
+    if (isExisting) {
+      applyElements((list) => list.map((element) => {
+        if (element.id !== current.id) return element;
+        const isUnchanged = element.text === text && element.color === color
+          && element.fontSize === current.fontSize && (element.listType || 'none') === listType;
+        return isUnchanged ? element : { ...element, text, color, fontSize: current.fontSize, listType };
+      }));
+      return;
+    }
+    applyElements((list) => [
+      ...list,
+      { type: 'text', id: current.id, x: current.x, y: current.y, text, color, fontSize: current.fontSize, listType }
+    ]);
+  }, [applyElements, setDraft]);
+
+  const cancelDraft = useCallback(() => setDraft(null), [setDraft]);
+
+  const updateDraftText = useCallback((text) => {
+    setDraft((current) => (current ? { ...current, text } : current));
+  }, [setDraft]);
+
+  const getSelection = () => canvasRef.current?.getSelectedIds() ?? [];
+
+  /** Apply an element operation to whatever is selected. */
+  const applyToSelection = useCallback((operation, value, tag) => {
+    const ids = getSelection();
+    if (ids.length === 0) return false;
+    applyElements((list) => operation(list, ids, value), tag ? { tag: `${tag}:${ids.join(',')}` } : undefined);
+    return true;
+  }, [applyElements]);
+
+  const undo = useCallback(() => {
+    commitDraft();
+    lastActionRef.current = null;
+    dispatch({ type: 'undo' });
+  }, [commitDraft]);
+
+  const redo = useCallback(() => {
+    commitDraft();
+    lastActionRef.current = null;
+    dispatch({ type: 'redo' });
+  }, [commitDraft]);
+
+  /** Swap in a different document, offering a way back to the one replaced. */
+  const replaceBoard = useCallback((action, message) => {
+    commitDraft();
+    const previous = latestRef.current.board;
+    lastActionRef.current = null;
+    dispatch(action);
+    showToast(message, {
+      action: { label: 'Undo', onAction: () => dispatch({ type: 'restore', board: previous }) }
+    });
+  }, [commitDraft, showToast]);
+
+  const { saveStatus, saveNow } = useBoardPersistence(board, {
+    onSaveFailed: (reason) => showToast(
+      reason === 'quota'
+        ? 'This browser\'s storage is full, so the board has stopped auto-saving. Use File → Save as a board file to keep your work.'
+        : 'The board could not be saved in this browser. Use File → Save as a board file to keep your work.',
+      { tone: 'error', duration: 12000 }
+    )
+  });
+
+  useReloadNotices({ board, isTyping: Boolean(draft), saveStatus, showToast });
+
+  /* ------------------------------ canvas callbacks -------------------------- */
+
+  const handleAddElement = useCallback((element) => {
+    applyElements((list) => [...list, element]);
+  }, [applyElements]);
+
+  const handleEditElement = useCallback((element, { isNew = false } = {}) => {
+    canvasRef.current?.clearSelection();
+    if (element.type === 'sticky') {
+      setDraft({
+        kind: 'sticky', id: element.id, isNew, x: element.x, y: element.y,
+        text: element.text || '', ...stickySize(element)
+      });
+      return;
+    }
+    const listType = element.listType || 'none';
+    setTextListType(listType);
+    setDraft({
+      kind: 'text', id: element.id, isNew: false, x: element.x, y: element.y, text: element.text || '',
+      fontSize: element.fontSize || DEFAULT_FONT_SIZE, color: element.color || '#000000', listType
+    });
+  }, [setDraft]);
+
+  const handleStartText = useCallback((point) => {
+    const latest = latestRef.current;
+    setDraft({
+      kind: 'text', id: createElementId(), isNew: true, x: point.x, y: point.y,
+      text: listStarter(latest.textListType), fontSize: latest.fontSize, color: latest.strokeColor,
+      listType: latest.textListType
+    });
+  }, [setDraft]);
+
+  // Clicking the board finishes whatever is being typed. With the text tool
+  // the same click goes on to start the next piece of text.
+  const handlePointerDownWhileEditing = useCallback(() => {
+    commitDraft();
+    return latestRef.current.selectedTool === 'text';
+  }, [commitDraft]);
+
+  const handleViewChange = useCallback(() => {
+    if (draftRef.current) setViewTick((tick) => tick + 1);
   }, []);
 
-  const activateTextEditing = useCallback((element) => {
-    if (element && element.type === 'text') {
-      const currentListType = element.listType || 'none';
-      setEditingElement({ id: element.id, text: element.text, isText: true, listType: currentListType });
-      setTextListType(currentListType);
-      const canvasGlobalRect = canvasRef.current?.getCanvasGlobalRect();
-      if (canvasGlobalRect) {
-        setTextAreaPosition({
-          x: canvasGlobalRect.left + element.x,
-          y: canvasGlobalRect.top + element.y,
-        });
-      }
-      setTimeout(() => {
-        const textarea = textAreaRef.current;
-        if (!textarea) return;
-        textarea.focus();
-        positionTextCaret(element);
-      }, 0);
+  // Right-clicking something makes it the selection (the canvas works out what
+  // `ids` should be), so the menu and the options row always agree.
+  const handleContextMenu = useCallback(({ clientX, clientY, boardPoint, ids }) => {
+    commitDraft();
+    if (ids.length > 0) setSelectedTool('select');
+    canvasRef.current?.setSelection(ids);
+    setContextMenu({ point: { x: clientX, y: clientY }, boardPoint });
+  }, [commitDraft]);
+
+  const closeContextMenu = useCallback(() => setContextMenu(null), []);
+
+  /* ----------------------------------- tools -------------------------------- */
+
+  const selectTool = useCallback((tool) => {
+    commitDraft();
+    setSelectedTool(tool);
+  }, [commitDraft]);
+
+  /** Put new elements on the page and leave them selected, ready to move. */
+  const addAndSelect = useCallback((added) => {
+    if (added.length === 0) return;
+    commitDraft();
+    applyElements((list) => [...list, ...added]);
+    setSelectedTool('select');
+    canvasRef.current?.setSelection(added.map((element) => element.id));
+  }, [applyElements, commitDraft]);
+
+  const deleteSelection = useCallback(() => {
+    const ids = getSelection();
+    if (ids.length === 0) return;
+    applyElements((list) => removeByIds(list, ids));
+  }, [applyElements]);
+
+  const clearPage = useCallback(() => {
+    commitDraft();
+    if (latestRef.current.elements.length === 0) return;
+    applyElements(() => []);
+    showToast('Page cleared', { action: { label: 'Undo', onAction: () => dispatch({ type: 'undo' }) } });
+  }, [applyElements, commitDraft, showToast]);
+
+  const selectAll = useCallback(() => {
+    commitDraft();
+    setSelectedTool('select');
+    canvasRef.current?.selectAll();
+  }, [commitDraft]);
+
+  const groupSelection = useCallback(() => {
+    // The id is made here, not inside the update, so the update stays pure.
+    applyToSelection(groupElements, createElementId());
+  }, [applyToSelection]);
+
+  const ungroupSelection = useCallback(() => applyToSelection(ungroupElements), [applyToSelection]);
+
+  const addStickyAt = useCallback((point) => {
+    const sticky = { ...buildStickyElement(point, latestRef.current.stickyNoteColor), id: createElementId() };
+    handleAddElement(sticky);
+    handleEditElement(sticky, { isNew: true });
+  }, [handleAddElement, handleEditElement]);
+
+  const handleStrokeColorChange = useCallback((color) => {
+    setStrokeColor(color);
+    if (draftRef.current?.kind === 'text') setDraft((current) => ({ ...current, color }));
+    else if (latestRef.current.selectedTool === 'select') applyToSelection(setInkColor, color, 'ink');
+  }, [applyToSelection, setDraft]);
+
+  const handleFillColorChange = useCallback((color) => {
+    setFillColor(color);
+    if (latestRef.current.selectedTool === 'select') applyToSelection(setElementFillColor, color, 'fill');
+  }, [applyToSelection]);
+
+  const handleStickyNoteColorChange = useCallback((color) => {
+    setStickyNoteColor(color);
+    const current = draftRef.current;
+    if (current?.kind === 'sticky') applyElements((list) => setNoteColor(list, [current.id], color));
+    else if (latestRef.current.selectedTool === 'select') applyToSelection(setNoteColor, color, 'note');
+  }, [applyElements, applyToSelection]);
+
+  const handleFontSizeChange = useCallback((size) => {
+    setFontSize(size);
+    if (draftRef.current?.kind === 'text') setDraft((current) => ({ ...current, fontSize: size }));
+    else if (latestRef.current.selectedTool === 'select') applyToSelection(setElementFontSize, size);
+  }, [applyToSelection, setDraft]);
+
+  const handleTextListTypeChange = useCallback((listType) => {
+    setTextListType(listType);
+    setDraft((current) => (
+      current?.kind === 'text'
+        ? { ...current, listType, text: formatTextForList(current.text, listType) }
+        : current
+    ));
+  }, [setDraft]);
+
+  const handleBoardBackgroundChange = useCallback((next) => {
+    const normalized = normalizeBackgroundId(next);
+    setBoardBackground(normalized);
+    try {
+      localStorage.setItem(BACKGROUND_KEY, normalized);
+    } catch (error) {
+      console.error('Could not save the board background:', error);
     }
-  }, [positionTextCaret]);
+  }, []);
 
-  const createAndActivateTextElement = useCallback((x, y) => {
-    const starterText = textListType === 'bullet'
-      ? '• '
-      : textListType === 'numbered'
-        ? '1. '
-        : '';
+  const handlePreferencesChange = useCallback((patch) => {
+    setPreferences((current) => {
+      const next = { ...current, ...patch };
+      savePreferences(next);
+      return next;
+    });
+  }, []);
 
-    const newText = {
-      type: 'text',
-      x,
-      y,
-      text: starterText,
-      color: strokeColor,
-      fontSize,
-      id: Date.now() + Math.random(),
-      listType: textListType
+  /* ------------------------------ images and files -------------------------- */
+
+  const insertImages = useCallback(async (files, boardPoint) => {
+    const imageFiles = files.filter(isImageFile);
+    if (imageFiles.length === 0) {
+      showToast('That file is not an image. Try a PNG, JPEG, GIF, WebP or SVG.', { tone: 'error' });
+      return;
+    }
+
+    const results = await Promise.allSettled(imageFiles.map(readImageFile));
+    results
+      .filter((result) => result.status === 'rejected')
+      .forEach((result) => showToast(result.reason?.message || 'That image could not be added.', { tone: 'error' }));
+
+    const center = boardPoint || canvasRef.current?.getViewCenter() || { x: 0, y: 0 };
+    const maxSide = MAX_IMAGE_SCREEN_SIZE / (canvasRef.current?.getScale() || 1);
+    const added = results
+      .filter((result) => result.status === 'fulfilled')
+      .map((result, index) => {
+        const { dataUrl, width, height } = result.value;
+        const fit = Math.min(1, maxSide / Math.max(width, height));
+        const shift = index * PASTE_OFFSET;
+        return {
+          type: 'image',
+          id: createElementId(),
+          x: center.x - (width * fit) / 2 + shift,
+          y: center.y - (height * fit) / 2 + shift,
+          width: width * fit,
+          height: height * fit,
+          imageData: dataUrl,
+          rotation: 0
+        };
+      });
+    addAndSelect(added);
+  }, [addAndSelect, showToast]);
+
+  const addTextAtCenter = useCallback((rawText) => {
+    const text = rawText.replace(/\r\n/g, '\n').slice(0, MAX_PASTED_TEXT_LENGTH).trim();
+    if (!text) return;
+    const latest = latestRef.current;
+    const center = canvasRef.current?.getViewCenter() || { x: 0, y: 0 };
+    addAndSelect([{
+      type: 'text', id: createElementId(), x: center.x, y: center.y, text,
+      color: latest.strokeColor, fontSize: latest.fontSize, listType: 'none'
+    }]);
+  }, [addAndSelect]);
+
+  const openBoardFile = useCallback(async (file) => {
+    try {
+      const { pages, background } = parseBoardFile(await file.text());
+      const wasBlank = latestRef.current.board.pages.every((entry) => getPageElements(entry).length === 0);
+      commitDraft();
+      lastActionRef.current = null;
+      dispatch({ type: 'appendPages', pages });
+      if (wasBlank && background) handleBoardBackgroundChange(background);
+      showToast(`Opened ${pages.length} ${pages.length === 1 ? 'page' : 'pages'} from ${file.name}`, { tone: 'success' });
+    } catch (error) {
+      showToast(error.message || 'That board file could not be opened.', { tone: 'error' });
+    }
+  }, [commitDraft, handleBoardBackgroundChange, showToast]);
+
+  const handleFilesChosen = useCallback((fileList, boardPoint) => {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) return;
+    const boardFile = files.find(isBoardFile);
+    if (boardFile) openBoardFile(boardFile);
+    else insertImages(files, boardPoint);
+  }, [insertImages, openBoardFile]);
+
+  const handleInputChange = useCallback((event) => {
+    handleFilesChosen(event.target.files);
+    // Reset so choosing the same file twice in a row still fires a change.
+    event.target.value = '';
+  }, [handleFilesChosen]);
+
+  const pickImage = useCallback(() => imageInputRef.current?.click(), []);
+  const pickBoardFile = useCallback(() => boardInputRef.current?.click(), []);
+
+  const saveBoardFile = useCallback(() => {
+    commitDraft();
+    const { board: current, boardBackground: background } = latestRef.current;
+    const blob = new Blob([serializeBoardFile(current, background)], { type: 'application/json' });
+    downloadBlob(blob, `teach-bound-board-${dateStamp()}.json`);
+    showToast('Board file saved to your downloads', { tone: 'success' });
+  }, [commitDraft, showToast]);
+
+  const exportPNG = useCallback(async (scale) => {
+    commitDraft();
+    const latest = latestRef.current;
+    try {
+      await exportPageAsPNG({
+        elements: latest.elements,
+        background: latest.boardBackground,
+        scale,
+        filename: `teach-bound-page-${latest.board.pageIndex + 1}-${dateStamp()}.png`
+      });
+      showToast('Image saved to your downloads', { tone: 'success' });
+    } catch (error) {
+      showToast(error.message || 'The image could not be exported.', { tone: 'error' });
+    }
+  }, [commitDraft, showToast]);
+
+  const exportPDF = useCallback(async () => {
+    commitDraft();
+    const latest = latestRef.current;
+    try {
+      await exportPagesAsPDF({ pages: latest.board.pages.map(getPageElements), background: latest.boardBackground });
+    } catch (error) {
+      showToast(error.message || 'The print dialog could not be opened.', { tone: 'error' });
+    }
+  }, [commitDraft, showToast]);
+
+  const saveToBrowser = useCallback(() => {
+    commitDraft();
+    // The commit above lands on the next render; save once it has.
+    setTimeout(() => {
+      if (saveNow()) showToast('Saved in this browser', { tone: 'success' });
+    }, 0);
+  }, [commitDraft, saveNow, showToast]);
+
+  /* ---------------------------------- pages --------------------------------- */
+
+  const goToPage = useCallback((index) => {
+    commitDraft();
+    lastActionRef.current = null;
+    dispatch({ type: 'goToPage', index });
+  }, [commitDraft]);
+
+  const changePages = useCallback((action) => {
+    commitDraft();
+    lastActionRef.current = null;
+    dispatch(action);
+  }, [commitDraft]);
+
+  const deletePage = useCallback(() => {
+    const { board: current } = latestRef.current;
+    if (current.pages.length <= 1) return;
+    replaceBoard({ type: 'deletePage', index: current.pageIndex }, `Page ${current.pageIndex + 1} deleted`);
+  }, [replaceBoard]);
+
+  const newBoard = useCallback(() => {
+    replaceBoard({ type: 'restore', board: createInitialBoard() }, 'Started a new board');
+  }, [replaceBoard]);
+
+  /* -------------------------------- clipboard ------------------------------- */
+
+  const { hasClipboard, copySelection, cutSelection, pasteClipboard, duplicateSelection } = useBoardClipboard({
+    canvasRef,
+    latestRef,
+    onAdd: addAndSelect,
+    onDeleteSelection: deleteSelection,
+    onPasteImages: insertImages,
+    onPasteText: addTextAtCenter,
+    showToast
+  });
+
+  /* ------------------------------- collaboration ---------------------------- */
+
+  const collabRef = useRef({});
+  const trackRemoteRef = useRef((updater) => updater);
+  const applyRemoteElements = useCallback((updater) => {
+    lastActionRef.current = null;
+    dispatch({ type: 'apply', updater: trackRemoteRef.current(updater) });
+  }, []);
+
+  const collab = useCollaboration(applyRemoteElements, elements);
+  const isInRoom = ENABLE_COLLABORATION && Boolean(collab.collabRoomId);
+  const trackRemote = useCollabSync({
+    elements, isActive: isInRoom, emitUpdate: collab.emitUpdate, emitDelete: collab.emitDelete
+  });
+  useLayoutEffect(() => {
+    collabRef.current = collab;
+    trackRemoteRef.current = trackRemote;
+  });
+
+  const handleJoinRoom = useCallback((code) => {
+    if (collabRef.current.joinRoom(code)) setIsShareDialogOpen(true);
+  }, []);
+
+  const handleLeaveRoom = useCallback(() => {
+    collabRef.current.leaveRoom();
+    setIsShareDialogOpen(false);
+  }, []);
+
+  /* ----------------------------- keyboard and theme ------------------------- */
+
+  useKeyboardShortcuts({
+    onSelectTool: selectTool,
+    onPickImage: pickImage,
+    onUndo: undo,
+    onRedo: redo,
+    onDuplicate: duplicateSelection,
+    onSelectAll: selectAll,
+    onSave: saveToBrowser,
+    onDelete: deleteSelection,
+    onEscape: () => canvasRef.current?.clearSelection(),
+    onNudge: (dx, dy) => applyToSelection((list, ids) => nudgeElements(list, ids, dx, dy), null, 'nudge'),
+    onBringToFront: () => applyToSelection(bringToFront),
+    onSendToBack: () => applyToSelection(sendToBack),
+    onGroup: groupSelection,
+    onUngroup: ungroupSelection,
+    onZoomIn: () => canvasRef.current?.zoomIn(),
+    onZoomOut: () => canvasRef.current?.zoomOut(),
+    onZoomReset: () => canvasRef.current?.resetView(),
+    onZoomFit: () => canvasRef.current?.fitToContent(),
+    onPreviousPage: () => { if (!isInRoom) goToPage(board.pageIndex - 1); },
+    onNextPage: () => { if (!isInRoom) goToPage(board.pageIndex + 1); },
+    onShowShortcuts: () => setIsShortcutsOpen(true)
+  }, { isDisabled: isShortcutsOpen || isShareDialogOpen });
+
+  useEffect(() => {
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const applyTheme = () => {
+      const isDark = preferences.theme === 'dark' || (preferences.theme === 'system' && Boolean(media?.matches));
+      document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+      // Keep the browser's own chrome (mobile address bar) matching the app.
+      document.querySelectorAll('meta[name="theme-color"]').forEach((meta) => {
+        meta.setAttribute('content', isDark ? DARK_CHROME_COLOR : LIGHT_CHROME_COLOR);
+      });
     };
 
-    updateElementsAndHistory((prevElements) => [...prevElements, newText]);
-    emitDraw(newText);
-    activateTextEditing(newText);
-  }, [activateTextEditing, emitDraw, fontSize, strokeColor, textListType, updateElementsAndHistory]);
+    applyTheme();
+    if (preferences.theme !== 'system' || !media?.addEventListener) return undefined;
+    media.addEventListener('change', applyTheme);
+    return () => media.removeEventListener('change', applyTheme);
+  }, [preferences.theme]);
 
-  const commitEditingElement = useCallback((options = {}) => {
-    const { startNewTextAt = null } = options;
+  // The text box is placed from the board's pan and zoom, which only the
+  // canvas knows; a window resize moves the board without changing either.
+  useEffect(() => {
+    if (!draft) return undefined;
+    const handleResize = () => setViewTick((tick) => tick + 1);
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [draft]);
 
-    if (editingElement) {
-      const liveEditorText = textAreaRef.current?.value ?? editingElement.text ?? '';
-      const existingElement = elementsRef.current.find((el) => el.id === editingElement.id);
+  /* -------------------------------- drag and drop --------------------------- */
 
-      if (editingElement.isText) {
-        const editingListType = editingElement.listType || textListType;
-        const formattedText = formatTextForListType(liveEditorText, editingListType);
+  const handleDragEnter = (event) => {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    // Enter and leave fire for every child element crossed; counting them is
+    // what stops the drop hint from flickering.
+    dragDepthRef.current += 1;
+    setIsDraggingFile(true);
+  };
 
-        if (!hasMeaningfulText(formattedText)) {
-          updateElementsAndHistory((prevElements) =>
-            prevElements.filter((el) => el.id !== editingElement.id)
-          );
-          emitDelete([editingElement.id]);
-        } else {
-          updateElementsAndHistory((prevElements) =>
-            prevElements.map((el) => {
-              if (el.id === editingElement.id) {
-                return { ...el, text: formattedText, listType: editingListType };
-              }
-              return el;
-            })
-          );
+  const handleDragOver = (event) => {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  };
 
-          if (existingElement) {
-            emitUpdate({ ...existingElement, text: formattedText, listType: editingListType });
-          }
-        }
-      } else {
-        updateElementsAndHistory((prevElements) =>
-          prevElements.map((el) => {
-            if (el.id === editingElement.id) {
-              return { ...el, text: liveEditorText };
-            }
-            return el;
-          })
-        );
+  const handleDragLeave = (event) => {
+    if (!hasDraggedFiles(event)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsDraggingFile(false);
+  };
 
-        if (existingElement) {
-          emitUpdate({ ...existingElement, text: liveEditorText });
-        }
-      }
+  const handleDrop = (event) => {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDraggingFile(false);
+    const boardPoint = canvasRef.current?.clientToBoard({ x: event.clientX, y: event.clientY });
+    handleFilesChosen(event.dataTransfer.files, boardPoint);
+  };
 
-      setEditingElement(null);
-    }
+  /* ---------------------------------- render -------------------------------- */
 
-    if (startNewTextAt && selectedTool === 'text') {
-      createAndActivateTextElement(startNewTextAt.x, startNewTextAt.y);
-    }
-  }, [
-    createAndActivateTextElement,
-    editingElement,
-    emitDelete,
-    emitUpdate,
-    formatTextForListType,
-    hasMeaningfulText,
-    selectedTool,
-    textListType,
-    updateElementsAndHistory
+  const selection = useMemo(() => describeSelection(elements, selectedIds), [elements, selectedIds]);
+  const isTextDraft = draft?.kind === 'text';
+  const optionsContext = draft ? draft.kind : selectedTool;
+
+  // While text is being typed the options row shows that text's own settings.
+  const shownStrokeColor = isTextDraft ? draft.color : strokeColor;
+  const shownFontSize = isTextDraft ? draft.fontSize : fontSize;
+  const shownListType = isTextDraft ? draft.listType : textListType;
+  const optionValues = useMemo(() => ({
+    strokeColor: shownStrokeColor,
+    fillColor,
+    lineWidth,
+    fontSize: shownFontSize,
+    textListType: shownListType,
+    stickyNoteColor,
+    selectionFontSize: selection.fontSize
+  }), [shownStrokeColor, fillColor, lineWidth, shownFontSize, shownListType, stickyNoteColor, selection.fontSize]);
+
+  const optionHandlers = useMemo(() => ({
+    onStrokeColorChange: handleStrokeColorChange,
+    onFillColorChange: handleFillColorChange,
+    onStickyNoteColorChange: handleStickyNoteColorChange,
+    onLineWidthChange: setLineWidth,
+    onFontSizeChange: handleFontSizeChange,
+    onTextListTypeChange: handleTextListTypeChange,
+    onDuplicate: duplicateSelection,
+    onCopy: copySelection,
+    onPaste: pasteClipboard,
+    onDelete: deleteSelection,
+    onSelectAll: selectAll,
+    onBringToFront: () => applyToSelection(bringToFront),
+    onSendToBack: () => applyToSelection(sendToBack),
+    onGroup: groupSelection,
+    onUngroup: ungroupSelection
+  }), [
+    handleStrokeColorChange, handleFillColorChange, handleStickyNoteColorChange, handleFontSizeChange,
+    handleTextListTypeChange, duplicateSelection, copySelection, pasteClipboard, deleteSelection,
+    selectAll, applyToSelection, groupSelection, ungroupSelection
   ]);
 
-  const handleTextAreaBlur = useCallback(() => {
-    if (suppressNextBlurRef.current) {
-      suppressNextBlurRef.current = false;
-      return;
-    }
-    commitEditingElement();
-  }, [commitEditingElement]);
+  const menuBoardPoint = contextMenu?.boardPoint;
+  const contextMenuActions = useMemo(() => ({
+    onEditText: handleEditElement,
+    onInkColor: handleStrokeColorChange,
+    onFillColor: handleFillColorChange,
+    onNoteColor: handleStickyNoteColorChange,
+    onCut: cutSelection,
+    onCopy: copySelection,
+    onPaste: () => pasteClipboard({ at: menuBoardPoint }),
+    onDuplicate: duplicateSelection,
+    onGroup: groupSelection,
+    onUngroup: ungroupSelection,
+    onBringToFront: () => applyToSelection(bringToFront),
+    onSendToBack: () => applyToSelection(sendToBack),
+    onDelete: deleteSelection,
+    onAddText: () => handleStartText(menuBoardPoint),
+    onAddSticky: () => addStickyAt(menuBoardPoint),
+    onSelectAll: selectAll,
+    onFit: () => canvasRef.current?.fitToContent()
+  }), [
+    menuBoardPoint, handleEditElement, handleStrokeColorChange, handleFillColorChange,
+    handleStickyNoteColorChange, cutSelection, copySelection, pasteClipboard, duplicateSelection,
+    groupSelection, ungroupSelection, applyToSelection, deleteSelection, handleStartText, addStickyAt, selectAll
+  ]);
 
-  const handleTextAreaChange = (event) => {
-    const { value } = event.target;
-    setEditingElement((prev) => (prev ? { ...prev, text: value } : prev));
-  };
+  const toggleTimer = useCallback(() => setIsTimerVisible((visible) => !visible), []);
+  const toggleSpotlight = useCallback(() => setIsSpotlightOn((on) => !on), []);
+  const closeSpotlight = useCallback(() => setIsSpotlightOn(false), []);
+  const closeTimer = useCallback(() => setIsTimerVisible(false), []);
+  const showShortcuts = useCallback(() => setIsShortcutsOpen(true), []);
+  const closeShortcuts = useCallback(() => setIsShortcutsOpen(false), []);
+  const openShare = useCallback(() => setIsShareDialogOpen(true), []);
 
-  const handleTextListTypeChange = useCallback((nextListType) => {
-    setTextListType(nextListType);
-    setEditingElement((prev) => {
-      if (!prev || !prev.isText) return prev;
-      return {
-        ...prev,
-        listType: nextListType,
-        text: formatTextForListType(prev.text || '', nextListType)
-      };
-    });
-
-    if (editingElement?.isText) {
-      requestAnimationFrame(() => {
-        const textarea = textAreaRef.current;
-        if (!textarea) return;
-
-        const value = textarea.value || '';
-        const isFreshBulletStarter = nextListType === 'bullet' && value === '• ';
-        const isFreshNumberStarter = nextListType === 'numbered' && value === '1. ';
-        if (isFreshBulletStarter || isFreshNumberStarter) {
-          const caretPosition = value.length;
-          textarea.setSelectionRange(caretPosition, caretPosition);
-        }
-      });
-    }
-  }, [editingElement, formatTextForListType]);
-
-  const getNextListNumber = useCallback((text, caretIndex) => {
-    const textBeforeCaret = text.slice(0, caretIndex);
-    const lines = textBeforeCaret.split('\n');
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const match = lines[i].match(/^\s*(\d+)\.\s/);
-      if (match) {
-        return Number(match[1]) + 1;
-      }
-    }
-    return 1;
-  }, []);
-
-  const handleTextAreaKeyDown = (event) => {
-    if (event.key === 'Enter' && event.shiftKey && editingElement?.isText && editingElement.listType && editingElement.listType !== 'none') {
-      event.preventDefault();
-      const textarea = event.target;
-      const start = textarea.selectionStart;
-      const end = textarea.selectionEnd;
-      const prefix = editingElement.listType === 'bullet'
-        ? '• '
-        : `${getNextListNumber(editingElement.text || '', start)}. `;
-      const nextText = `${editingElement.text.slice(0, start)}\n${prefix}${editingElement.text.slice(end)}`;
-      const nextCaret = start + 1 + prefix.length;
-
-      setEditingElement((prev) => ({ ...prev, text: nextText }));
-      requestAnimationFrame(() => {
-        textarea.selectionStart = nextCaret;
-        textarea.selectionEnd = nextCaret;
-      });
-      return;
-    }
-
-    if (event.key === 'Enter' && !event.shiftKey) {
-      event.preventDefault();
-      commitEditingElement();
-    }
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      setEditingElement(null);
-    }
-  };
-
-  const handleTextCanvasClickWhileEditing = useCallback((x, y) => {
-    suppressNextBlurRef.current = true;
-    commitEditingElement({ startNewTextAt: { x, y } });
-  }, [commitEditingElement]);
-
-  const handleToolSelection = useCallback((nextTool) => {
-    if (editingElement && nextTool !== selectedTool) {
-      suppressNextBlurRef.current = true;
-      commitEditingElement();
-      textAreaRef.current?.blur();
-    }
-    setSelectedTool(nextTool);
-  }, [commitEditingElement, editingElement, selectedTool]);
-
-  const handleUndo = useCallback(() => {
-    if (historyStep > 0) {
-      const nextStep = historyStep - 1;
-      historyStepRef.current = nextStep;
-      setHistoryStep(nextStep);
-    }
-  }, [historyStep]);
-
-  const handleRedo = useCallback(() => {
-    if (historyStep < history.length - 1) {
-      const nextStep = historyStep + 1;
-      historyStepRef.current = nextStep;
-      setHistoryStep(nextStep);
-    }
-  }, [historyStep, history.length]);
-
-  // Enhanced Clear function with sound alert
-  const handleClearFrame = () => {
-    // Play sound alert
-    try {
-      // Create a simple beep sound using Web Audio API
-      const audioContext = new (window.AudioContext || window.webkitAudioContext)();
-      const oscillator = audioContext.createOscillator();
-      const gainNode = audioContext.createGain();
-
-      oscillator.connect(gainNode);
-      gainNode.connect(audioContext.destination);
-
-      oscillator.frequency.value = 800; // Frequency in Hz
-      oscillator.type = 'sine';
-
-      gainNode.gain.setValueAtTime(0.3, audioContext.currentTime);
-      gainNode.gain.exponentialRampToValueAtTime(0.01, audioContext.currentTime + 0.5);
-
-      oscillator.start(audioContext.currentTime);
-      oscillator.stop(audioContext.currentTime + 0.5);
-    } catch (error) {
-      console.log('Audio not supported or blocked:', error);
-    }
-
-    // Show confirmation dialog
-    const confirmed = window.confirm("⚠️ CLEAR CANVAS WARNING ⚠️\n\nThis will permanently delete everything on the canvas and cannot be undone.\n\nAre you sure you want to continue?");
-    if (confirmed) {
-      setHistory([[]]);
-      setHistoryStep(0);
-      emitClear();
-    }
-  };
-
-  const handleDownloadPNG = (scale = 1) => canvasRef.current?.downloadAsPNG(scale);
-  const handleDownloadPDF = () => canvasRef.current?.downloadAsPDF();
-
-  const handleDeleteSelected = useCallback(() => {
-    const selected = canvasRef.current?.getSelectedElements() || [];
-    const selectedIds = selected.map(el => el.id);
-    if (selectedIds.length > 0) {
-      canvasRef.current?.deleteSelectedElements();
-      emitDelete(selectedIds);
-    }
-  }, [emitDelete]);
-
-  // Auto-save to localStorage
-  const saveToLocalStorage = useCallback((showIndicator = false) => {
-    try {
-      const safeHistoryStep = Math.max(0, Math.min(historyStep, history.length - 1));
-      const historyStartIndex = Math.max(0, safeHistoryStep - PERSISTED_HISTORY_LIMIT + 1);
-      const persistedHistory = history.slice(historyStartIndex, safeHistoryStep + 1);
-
-      const dataToSave = {
-        history: persistedHistory,
-        historyStep: persistedHistory.length - 1,
-        timestamp: Date.now()
-      };
-      localStorage.setItem('teachbound-canvas-data', JSON.stringify(dataToSave));
-      if (showIndicator) {
-        setShowSaveIndicator(true);
-        setTimeout(() => setShowSaveIndicator(false), 2000);
-      }
-    } catch (error) {
-      console.error('Error saving to localStorage:', error);
-      // If localStorage is full, try to clear old data
-      if (error.name === 'QuotaExceededError') {
-        console.warn('localStorage quota exceeded, clearing old data');
-        localStorage.removeItem('teachbound-canvas-data');
-      }
-    }
-  }, [history, historyStep]);
-
-  // Save when history changes, deferred slightly to reduce interaction overhead.
-  useEffect(() => {
-    let idleCallbackId;
-    const saveTimer = setTimeout(() => {
-      if (history.length > 0) {
-        if ('requestIdleCallback' in window) {
-          idleCallbackId = window.requestIdleCallback(() => saveToLocalStorage(), { timeout: 1500 });
-        } else {
-          saveToLocalStorage();
-        }
-      }
-    }, 1200);
-
-    return () => {
-      clearTimeout(saveTimer);
-      if (idleCallbackId !== undefined && 'cancelIdleCallback' in window) {
-        window.cancelIdleCallback(idleCallbackId);
-      }
-    };
-  }, [history, historyStep, saveToLocalStorage]);
-
-  // Manual save function
-  const handleManualSave = useCallback(() => {
-    saveToLocalStorage(true);
-  }, [saveToLocalStorage]);
-
-  // Clear saved data
-  const handleClearSaved = () => {
-    if (window.confirm('This will clear your saved work from browser storage. Are you sure?')) {
-      localStorage.removeItem('teachbound-canvas-data');
-      setShowSaveIndicator(true);
-      setTimeout(() => setShowSaveIndicator(false), 2000);
-    }
-  };
-
-  // Handle image upload - creates image element that fits within canvas
-  const handleImageUpload = useCallback((imageData) => {
-    const img = new window.Image();
-
-    img.onload = () => {
-      // Get canvas dimensions
-      const canvasRect = canvasRef.current?.getCanvasGlobalRect();
-      const maxWidth = (canvasRect?.width || 800) * 0.6; // Max 60% of canvas width
-      const maxHeight = (canvasRect?.height || 600) * 0.6; // Max 60% of canvas height
-
-      // Calculate size to fit within bounds while maintaining aspect ratio
-      let width = img.width || 200;
-      let height = img.height || 200;
-
-      // Handle edge case where dimensions might be 0
-      if (width === 0) width = 200;
-      if (height === 0) height = 200;
-
-      const aspectRatio = width / height;
-
-      if (width > maxWidth) {
-        width = maxWidth;
-        height = width / aspectRatio;
-      }
-      if (height > maxHeight) {
-        height = maxHeight;
-        width = height * aspectRatio;
-      }
-
-      // Center the image on canvas
-      const x = ((canvasRect?.width || 800) - width) / 2;
-      const y = ((canvasRect?.height || 600) - height) / 2;
-
-      const newImage = {
-        type: 'image',
-        id: Date.now(),
-        x,
-        y,
-        width,
-        height,
-        rotation: 0,
-        imageData
-      };
-
-      updateElementsAndHistory(prev => [...prev, newImage]);
-      emitDraw(newImage); // Share image
-      handleToolSelection('select'); // Switch to select tool after adding image
-    };
-
-    img.onerror = () => {
-      console.error('Failed to load image');
-      alert('Could not load this image format. Please try converting it to PNG or JPEG first.');
-    };
-
-    // Set crossOrigin for potential CORS issues
-    img.crossOrigin = 'anonymous';
-    img.src = imageData;
-  }, [updateElementsAndHistory, emitDraw, handleToolSelection]);
-
-  // Handle file drop - supports all common image formats
-  const handleDrop = useCallback((event) => {
-    event.preventDefault();
-    setIsDraggingFile(false);
-
-    const file = event.dataTransfer.files?.[0];
-    if (!file) return;
-
-    // Check if it's an image file (by type or extension)
-    const isImage = file.type.startsWith('image/') ||
-      /\.(jpg|jpeg|png|gif|webp|svg|bmp|ico|tiff?|heic|heif|avif)$/i.test(file.name);
-
-    if (isImage) {
-      // For HEIC/HEIF files, try to convert using canvas if browser doesn't support
-      const isHeic = /\.(heic|heif)$/i.test(file.name) || file.type === 'image/heic' || file.type === 'image/heif';
-
-      if (isHeic) {
-        const reader = new FileReader();
-        reader.onload = (e) => {
-          const img = new window.Image();
-          img.onload = () => {
-            // Convert to PNG using canvas for better compatibility
-            const canvas = document.createElement('canvas');
-            canvas.width = img.width;
-            canvas.height = img.height;
-            const ctx = canvas.getContext('2d');
-            ctx.drawImage(img, 0, 0);
-            const pngDataUrl = canvas.toDataURL('image/png');
-            handleImageUpload(pngDataUrl);
-          };
-          img.onerror = () => {
-            alert('HEIC/HEIF format is not supported by your browser. Please convert the image to PNG or JPEG first.');
-          };
-          img.src = e.target.result;
-        };
-        reader.readAsDataURL(file);
-      } else {
-        const reader = new FileReader();
-        reader.onload = (e) => {
-          handleImageUpload(e.target.result);
-        };
-        reader.readAsDataURL(file);
-      }
-    }
-  }, [handleImageUpload]);
-
-  const handleDragOver = useCallback((event) => {
-    event.preventDefault();
-    setIsDraggingFile(true);
-  }, []);
-
-  const handleDragLeave = useCallback((event) => {
-    event.preventDefault();
-    setIsDraggingFile(false);
-  }, []);
-
-  // Copy selected elements
-  const handleCopy = useCallback(() => {
-    const selectedElements = canvasRef.current?.getSelectedElements();
-    if (selectedElements && selectedElements.length > 0) {
-      setClipboard([...selectedElements]);
-      // Show copy feedback
-      setShowSaveIndicator(true);
-      setTimeout(() => setShowSaveIndicator(false), 1000);
-    }
-  }, []);
-
-  // Paste elements
-  const handlePaste = useCallback(() => {
-    if (clipboard.length > 0) {
-      const offset = 20; // Offset pasted elements
-      const pastedElements = clipboard.map(el => ({
-        ...el,
-        id: Date.now() + Math.random(), // New unique ID
-        x: el.x + offset,
-        y: el.y + offset,
-        // Adjust end coordinates for shapes
-        ...(el.endX !== undefined && { endX: el.endX + offset }),
-        ...(el.endY !== undefined && { endY: el.endY + offset }),
-        // Adjust path for strokes
-        ...(el.path && {
-          path: el.path.map(point => ({
-            x: point.x + offset,
-            y: point.y + offset
-          }))
-        })
-      }));
-
-      updateElementsAndHistory((prevElements) => [
-        ...prevElements,
-        ...pastedElements
-      ]);
-      // Emit pasted elements
-      pastedElements.forEach(el => emitDraw(el));
-    }
-  }, [clipboard, updateElementsAndHistory, emitDraw]);
-
-  // Duplicate selected elements
-  const handleDuplicate = useCallback(() => {
-    handleCopy();
-    setTimeout(() => handlePaste(), 100);
-  }, [handleCopy, handlePaste]);
-
-  // Keyboard shortcuts handler
-  useEffect(() => {
-    const handleKeyDown = (event) => {
-      // Don't trigger shortcuts when typing in textarea
-      if (event.target.tagName === 'TEXTAREA' || event.target.tagName === 'INPUT') {
-        return;
-      }
-
-      const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
-      const cmdOrCtrl = isMac ? event.metaKey : event.ctrlKey;
-
-      // Tool selection shortcuts
-      if (!cmdOrCtrl && !event.shiftKey && !event.altKey) {
-        switch (event.key.toLowerCase()) {
-          case 'v':
-            handleToolSelection('select');
-            event.preventDefault();
-            break;
-          case 'p':
-            handleToolSelection('pen');
-            event.preventDefault();
-            break;
-          case 'e':
-            handleToolSelection('eraser');
-            event.preventDefault();
-            break;
-          case 'n':
-            handleToolSelection('sticky');
-            event.preventDefault();
-            break;
-          case 't':
-            handleToolSelection('text');
-            event.preventDefault();
-            break;
-          case 'h':
-            handleToolSelection('highlighter');
-            event.preventDefault();
-            break;
-          case 'r':
-            handleToolSelection('rectangle');
-            event.preventDefault();
-            break;
-          case 'c':
-            handleToolSelection('circle');
-            event.preventDefault();
-            break;
-          case 'l':
-            handleToolSelection('line');
-            event.preventDefault();
-            break;
-          case 'a':
-            handleToolSelection('arrow');
-            event.preventDefault();
-            break;
-          case 'i':
-            // Trigger image upload (same as clicking image tool)
-            document.querySelector('input[type="file"][accept="image/*"]')?.click();
-            event.preventDefault();
-            break;
-          case 'escape':
-            // Deselect all
-            canvasRef.current?.clearSelection();
-            event.preventDefault();
-            break;
-          case 'delete':
-          case 'backspace':
-            // Delete selected elements
-            handleDeleteSelected();
-            event.preventDefault();
-            break;
-          default:
-            break;
-        }
-      }
-
-      // Cmd/Ctrl shortcuts
-      if (cmdOrCtrl) {
-        switch (event.key.toLowerCase()) {
-          case 'z':
-            if (event.shiftKey) {
-              handleRedo();
-            } else {
-              handleUndo();
-            }
-            event.preventDefault();
-            break;
-          case 'y':
-            handleRedo();
-            event.preventDefault();
-            break;
-          case 'c':
-            handleCopy();
-            event.preventDefault();
-            break;
-          case 'v':
-            handlePaste();
-            event.preventDefault();
-            break;
-          case 'd':
-            handleDuplicate();
-            event.preventDefault();
-            break;
-          case 's':
-            handleManualSave();
-            event.preventDefault();
-            break;
-          case 'a':
-            // Select all
-            canvasRef.current?.selectAll();
-            event.preventDefault();
-            break;
-          default:
-            break;
-        }
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedTool, handleToolSelection, handleUndo, handleRedo, handleCopy, handlePaste,
-    handleDuplicate, handleDeleteSelected, handleManualSave]);
-
-  const handleShare = () => {
-    const roomId = Math.random().toString(36).substring(7);
-    const url = `${window.location.origin}?room=${roomId}`;
-    if (!collabRoomId) {
-      window.history.pushState({}, '', `?room=${roomId}`);
-      setCollabRoomId(roomId);
-      alert(`Collaboration session started! Share this URL:\n${url}`);
-    } else {
-      alert(`Already in a session! Share this URL:\n${window.location.href}`);
-    }
-  };
+  const editorPlacement = draft && canvasRef.current
+    ? { position: canvasRef.current.boardToLocal(draft), scale: canvasRef.current.getScale() }
+    : null;
 
   return (
-    <div className="App">
-      <header className="app-header">
-        <div className="app-heading">
-          <h1 className="app-title">{APP_NAME}</h1>
-          <p className="app-slogan">
-            <span className="app-subtitle-inline">{APP_SUBTITLE}</span>{' '}
-            <a href="https://github.com/sai-educ/TeachBound" target="_blank" rel="noopener noreferrer">Open source</a>, ad-free, and 100% free to use. {' '}
-            <a href="https://forms.gle/WShMfsvVaLc34QeaA" target="_blank" rel="noopener noreferrer">Please provide feedback or suggestions.</a>{' '}
-            Developed by <a href="https://www.gattupalli.com/" target="_blank" rel="noopener noreferrer">Sai Gattupalli, PhD</a>.
-          </p>
-        </div>
-        {collabRoomId && (
-          <div className="room-indicator">
-            <span className="room-id">Room: {collabRoomId}</span>
-            <span className={`connection-status ${isConnected ? 'connected' : 'disconnected'}`}>
-              {isConnected ? '●' : '○'}
-            </span>
-          </div>
-        )}
-      </header>
-      <div
-        className={`main-content-wrapper ${isDraggingFile ? 'dragging-file' : ''}`}
-        onDrop={handleDrop}
+    <div className="app">
+      <Toolbar
+        selectedTool={selectedTool}
+        onSelectTool={selectTool}
+        displayMode={preferences.toolbarDisplayMode}
+        canUndo={canUndo(board)}
+        canRedo={canRedo(board)}
+        canClear={elements.length > 0}
+        onUndo={undo}
+        onRedo={redo}
+        onClear={clearPage}
+        boardBackground={boardBackground}
+        onBoardBackgroundChange={handleBoardBackgroundChange}
+        isTimerVisible={isTimerVisible}
+        onToggleTimer={toggleTimer}
+        isSpotlightOn={isSpotlightOn}
+        onToggleSpotlight={toggleSpotlight}
+        onPickImage={pickImage}
+        onNewBoard={newBoard}
+        onOpenBoard={pickBoardFile}
+        onSaveBoardFile={saveBoardFile}
+        onExportPNG={exportPNG}
+        onExportPDF={exportPDF}
+        preferences={preferences}
+        onPreferencesChange={handlePreferencesChange}
+        onShowShortcuts={showShortcuts}
+        isCollaborationEnabled={ENABLE_COLLABORATION}
+        onShare={openShare}
+        optionsContext={optionsContext}
+        isEditingText={Boolean(draft)}
+        optionValues={optionValues}
+        selection={selection}
+        hasClipboard={hasClipboard}
+        saveStatus={saveStatus}
+        optionHandlers={optionHandlers}
+      />
+
+      <main
+        className="board-area"
+        onDragEnter={handleDragEnter}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
       >
-        <Toolbar
-          selectedTool={selectedTool}
-          setSelectedTool={handleToolSelection}
-          strokeColor={strokeColor}
-          setStrokeColor={setStrokeColor}
-          fillColor={fillColor}
-          setFillColor={setFillColor}
-          lineWidth={lineWidth}
-          setLineWidth={setLineWidth}
-          fontSize={fontSize}
-          setFontSize={setFontSize}
-          textListType={textListType}
-          onTextListTypeChange={handleTextListTypeChange}
-          stickyNoteColor={stickyNoteColor}
-          setStickyNoteColor={setStickyNoteColor}
-          toolbarDisplayMode={toolbarDisplayMode}
-          setToolbarDisplayMode={setToolbarDisplayMode}
-          onUndo={handleUndo}
-          onRedo={handleRedo}
-          onClearFrame={handleClearFrame}
-          canUndo={historyStep > 0}
-          canRedo={historyStep < history.length - 1}
-          onDownloadPNG={handleDownloadPNG}
-          onDownloadPDF={handleDownloadPDF}
-          onDeleteSelected={handleDeleteSelected}
-          onCopy={handleCopy}
-          onPaste={handlePaste}
-          onDuplicate={handleDuplicate}
-          onSave={handleManualSave}
-          onClearSaved={handleClearSaved}
-          hasClipboard={clipboard.length > 0}
-          onImageUpload={handleImageUpload}
-          onShare={handleShare}
-        />
         <Canvas
           ref={canvasRef}
           selectedTool={selectedTool}
           strokeColor={strokeColor}
           fillColor={fillColor}
           lineWidth={lineWidth}
-          fontSize={fontSize}
-          textListType={textListType}
           stickyNoteColor={stickyNoteColor}
           elements={elements}
-          onDrawingOrElementComplete={handleDrawingOrElementComplete}
-          updateElementsAndHistory={updateElementsAndHistory}
-          editingElementId={editingElement?.id}
-          activateStickyNoteEditing={activateStickyNoteEditing}
-          activateTextEditing={activateTextEditing}
-          onTextCanvasClickWhileEditing={handleTextCanvasClickWhileEditing}
-          onCursorMove={emitCursorMove}
-          remoteCursors={remoteCursors}
+          boardBackground={boardBackground}
+          pageId={page.id}
+          editingElementId={draft ? draft.id : null}
+          remoteCursors={collab.remoteCursors}
+          onAddElement={handleAddElement}
+          onUpdateElements={applyElements}
+          onEditElement={handleEditElement}
+          onStartText={handleStartText}
+          onPointerDownWhileEditing={handlePointerDownWhileEditing}
+          onSelectionChange={setSelectedIds}
+          onContextMenu={handleContextMenu}
+          onViewChange={handleViewChange}
+          onCursorMove={isInRoom ? collab.emitCursorMove : undefined}
         />
-      </div>
 
-      {editingElement && (
-        <textarea
-          ref={textAreaRef}
-          className="sticky-note-textarea"
-          style={{
-            position: 'absolute',
-            top: `${textAreaPosition.y}px`,
-            left: `${textAreaPosition.x}px`,
-            width: editingElement.isText ? '300px' : '150px',
-            height: editingElement.isText ? 'auto' : '100px',
-            minHeight: editingElement.isText ? '30px' : '100px',
-            fontSize: editingElement.isText ? `${fontSize}px` : '14px',
-            backgroundColor: editingElement.isText ? 'rgba(255, 255, 255, 0.95)' : 'rgba(255, 250, 205, 0.95)',
-          }}
-          value={editingElement.text}
-          onChange={handleTextAreaChange}
-          onBlur={handleTextAreaBlur}
-          onKeyDown={handleTextAreaKeyDown}
+        {draft && editorPlacement && (
+          <TextEditor
+            key={draft.id}
+            draft={draft}
+            position={editorPlacement.position}
+            scale={editorPlacement.scale}
+            onChange={updateDraftText}
+            onCommit={commitDraft}
+            onCancel={cancelDraft}
+          />
+        )}
+
+        {isSpotlightOn && <Spotlight onClose={closeSpotlight} />}
+
+        <PageBar
+          pageIndex={board.pageIndex}
+          pageCount={board.pages.length}
+          isLocked={isInRoom}
+          onPrevious={() => goToPage(board.pageIndex - 1)}
+          onNext={() => goToPage(board.pageIndex + 1)}
+          onAdd={() => changePages({ type: 'addPage' })}
+          onDuplicate={() => changePages({ type: 'duplicatePage' })}
+          onDelete={deletePage}
         />
-      )}
 
-      {/* Save Indicator */}
-      {showSaveIndicator && (
-        <div className="save-indicator">
-          ✓ Saved
-        </div>
+        <p className="board-credit">
+          <a href={SOURCE_URL} target="_blank" rel="noopener noreferrer">Open source</a>
+          <span aria-hidden="true">·</span>
+          <a href={FEEDBACK_URL} target="_blank" rel="noopener noreferrer">Send feedback</a>
+          <span aria-hidden="true">·</span>
+          <a href={AUTHOR_URL} target="_blank" rel="noopener noreferrer">by Sai Gattupalli, PhD</a>
+        </p>
+
+        {isInRoom && (
+          <button type="button" className="room-indicator floating-pill" onClick={openShare} title="Show sharing options">
+            <span className={`room-dot ${collab.isConnected ? 'is-connected' : ''}`} aria-hidden="true" />
+            <span className="room-code">{collab.collabRoomId}</span>
+            {collab.isConnected && (
+              <span className="room-peers">{collab.peerCount === 0 ? 'just you' : `+${collab.peerCount}`}</span>
+            )}
+          </button>
+        )}
+
+        {isTimerVisible && <ClassroomTimer onClose={closeTimer} />}
+
+        {isDraggingFile && (
+          <div className="drop-hint" aria-hidden="true">
+            <div className="drop-hint-card">Drop an image or a board file to add it</div>
+          </div>
+        )}
+      </main>
+
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept={IMAGE_ACCEPT}
+        multiple
+        hidden
+        onChange={handleInputChange}
+        aria-label="Choose images to add"
+      />
+      <input
+        ref={boardInputRef}
+        type="file"
+        accept={BOARD_FILE_ACCEPT}
+        hidden
+        onChange={handleInputChange}
+        aria-label="Choose a board file to open"
+      />
+
+      <BoardContextMenu
+        menu={contextMenu}
+        elements={elements}
+        selectedIds={selectedIds}
+        hasClipboard={hasClipboard}
+        onClose={closeContextMenu}
+        actions={contextMenuActions}
+      />
+
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      <ShortcutsDialog isOpen={isShortcutsOpen} onClose={closeShortcuts} />
+
+      {ENABLE_COLLABORATION && (
+        <ShareDialog
+          isOpen={isShareDialogOpen}
+          onClose={() => setIsShareDialogOpen(false)}
+          roomCode={collab.collabRoomId}
+          isConnected={collab.isConnected}
+          peerCount={collab.peerCount}
+          onJoin={handleJoinRoom}
+          onLeave={handleLeaveRoom}
+        />
       )}
     </div>
   );

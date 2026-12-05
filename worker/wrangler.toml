@@ -1,0 +1,16 @@
+name = "teachbound-collab"
+main = "src/index.js"
+compatibility_date = "2025-04-01"
+
+# SQLite-backed Durable Objects are the only kind available on the Workers Free
+# plan, so the migration below must use new_sqlite_classes (not new_classes).
+[[durable_objects.bindings]]
+name = "WHITEBOARD_ROOM"
+class_name = "WhiteboardRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WhiteboardRoom"]
+
+[observability]
+enabled = true

@@ -1,0 +1,52 @@
+/* src/ShortcutsDialog.css */
+
+.shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px 28px;
+}
+
+.shortcuts-section h3 {
+  margin: 12px 0 6px;
+  color: var(--tb-text-faint);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.shortcuts-section dl {
+  margin: 0;
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 4px 0;
+  font-size: 13px;
+}
+
+.shortcut-row dt {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 3px;
+}
+
+.shortcut-row dd {
+  margin: 0;
+  color: var(--tb-text-muted);
+}
+
+.dialog-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.dialog-link:hover {
+  text-decoration: underline;
+}

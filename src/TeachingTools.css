@@ -1,0 +1,194 @@
+/* src/TeachingTools.css */
+
+/* ----------------------------- Classroom timer ---------------------------- */
+/* Sits in the top-right corner of the board, clear of the page and zoom
+   controls along the bottom edge. */
+.classroom-timer {
+  position: absolute;
+  top: 14px;
+  right: calc(14px + env(safe-area-inset-right, 0px));
+  z-index: var(--z-overlay);
+  width: 208px;
+  padding: 12px;
+  background-color: var(--tb-surface-raised);
+  border: 1px solid var(--tb-border);
+  border-radius: var(--tb-radius-lg);
+  box-shadow: var(--tb-shadow-lg);
+  color: var(--tb-text);
+  animation: classroom-timer-in 200ms var(--tb-ease) both;
+}
+
+@keyframes classroom-timer-in {
+  from { opacity: 0; transform: translateY(-6px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.classroom-timer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.classroom-timer-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--tb-text-faint);
+}
+
+.classroom-timer-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--tb-radius-sm);
+  background: transparent;
+  color: var(--tb-text-faint);
+  cursor: pointer;
+}
+
+.classroom-timer-close:hover {
+  background-color: var(--tb-hover);
+  color: var(--tb-text);
+}
+
+.classroom-timer-clock {
+  font-size: 40px;
+  font-weight: 700;
+  line-height: 1.1;
+  text-align: center;
+  color: var(--tb-text);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+.classroom-timer-clock.almost-done {
+  color: #d97706;
+}
+
+.classroom-timer-clock.finished {
+  color: #d90429;
+}
+
+.classroom-timer-progress {
+  height: 4px;
+  margin: 8px 0 10px;
+  border-radius: 999px;
+  background-color: var(--tb-pressed);
+  overflow: hidden;
+}
+
+.classroom-timer-progress-fill {
+  height: 100%;
+  background-color: var(--tb-accent);
+  border-radius: 999px;
+  transition: width 0.25s linear;
+}
+
+.classroom-timer-presets {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.classroom-timer-preset {
+  flex: 1;
+  padding: 6px 0;
+  border: 1px solid var(--tb-border);
+  border-radius: var(--tb-radius-sm);
+  background-color: var(--tb-surface);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--tb-text-muted);
+  cursor: pointer;
+  font-family: inherit;
+  transition: background-color var(--tb-fast) var(--tb-ease), transform var(--tb-fast) var(--tb-ease);
+}
+
+.classroom-timer-preset:hover,
+.classroom-timer-button:hover:not(:disabled) {
+  background-color: var(--tb-hover);
+}
+
+.classroom-timer-preset:active,
+.classroom-timer-button:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.classroom-timer-preset.active,
+.classroom-timer-preset.active:hover {
+  background-color: var(--tb-accent-soft);
+  border-color: var(--tb-accent);
+  color: var(--tb-accent-soft-text);
+}
+
+.classroom-timer-controls {
+  display: flex;
+  gap: 4px;
+}
+
+.classroom-timer-button {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 7px 0;
+  border: 1px solid var(--tb-border);
+  border-radius: var(--tb-radius-sm);
+  background-color: var(--tb-surface);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--tb-text-muted);
+  cursor: pointer;
+  font-family: inherit;
+  transition: background-color var(--tb-fast) var(--tb-ease), transform var(--tb-fast) var(--tb-ease);
+}
+
+.classroom-timer-button.primary,
+.classroom-timer-button.primary:hover:not(:disabled) {
+  background-color: var(--tb-accent);
+  border-color: var(--tb-accent);
+  color: var(--tb-on-accent);
+}
+
+.classroom-timer-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* -------------------------------- Spotlight ------------------------------- */
+/* Covers the board only, not the whole viewport — dimming the toolbar made
+   every control look faint and unreadable while the spotlight was on. */
+.spotlight-overlay {
+  position: absolute;
+  inset: 0;
+  /* Above the board and the text box, below the page and zoom controls. */
+  z-index: 6;
+  /* Purely visual — input must still reach the board underneath. */
+  pointer-events: none;
+}
+
+/* Touch devices get larger controls, matching the toolbar. */
+@media (pointer: coarse) {
+  .classroom-timer {
+    width: 240px;
+    padding: 14px;
+  }
+
+  .classroom-timer-preset,
+  .classroom-timer-button {
+    min-height: 44px;
+    font-size: 13px;
+  }
+
+  .classroom-timer-close {
+    width: 44px;
+    height: 44px;
+  }
+}

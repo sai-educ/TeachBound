@@ -1,619 +1,549 @@
 /* src/Toolbar.css */
-.toolbar-wrapper {
+
+.top-bar {
+  position: relative;
+  z-index: var(--z-top-bar);
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--tb-border);
+  background: var(--tb-surface);
+  box-shadow: var(--tb-shadow-sm);
+  padding-top: env(safe-area-inset-top, 0px);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ------------------------------- first row ------------------------------- */
+
+.top-bar-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px calc(12px + env(safe-area-inset-right, 0px)) 6px calc(12px + env(safe-area-inset-left, 0px));
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-right: 6px;
+}
+
+.brand-mark {
+  display: block;
+  flex: 0 0 auto;
+}
+
+.brand-text {
   display: flex;
   flex-direction: column;
-  background-color: #ffffff;
-  padding: 6px;
-  margin: 5px;
-  border-radius: 6px;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1);
-  flex-shrink: 0;
-  font-family: 'Open Sans', Arial, sans-serif;
-  position: relative;
-  z-index: 1000;
+  gap: 1px;
+  min-width: 0;
 }
 
-.toolbar-section {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 0;
+.brand-name {
+  margin: 0;
+  color: var(--tb-text);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
 }
 
-.toolbar-section:not(:last-child) {
-  border-bottom: 1px solid #e0e0e0;
-  margin-bottom: 4px;
-  padding-bottom: 6px;
-}
-
-/* Main Toolbar - Single Row Layout */
-.main-toolbar {
-  justify-content: flex-start;
-  align-items: center;
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  gap: 8px;
-}
-
-.main-tools {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.stroke-group,
-.line-width-group,
-.action-tools {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.download-settings-group {
-  margin-left: auto;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-/* Options Section */
-.options-section {
-  justify-content: flex-start;
-  flex-wrap: wrap;
+/* Says what the app is to someone seeing it for the first time. */
+.brand-tagline {
+  margin: 0;
+  color: var(--tb-text-faint);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
 }
 
 .tool-group {
   display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.options-label {
-  font-size: 11px;
-  color: #555;
-  margin-right: 4px;
-  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 2px;
-  white-space: nowrap;
-  font-family: 'Open Sans', Arial, sans-serif;
-  font-weight: 500;
+  padding: 3px;
+  border: 1px solid var(--tb-border);
+  border-radius: 12px;
+  background: var(--tb-surface-sunken);
 }
 
-.separator {
-  width: 1px;
-  height: 20px;
-  background-color: #dee2e6;
-  margin: 0 4px;
-  flex-shrink: 0;
+/* Pushes the classroom and board groups to the right-hand side. */
+.tool-group-push {
+  margin-left: auto;
 }
 
-/* Tool Buttons - Base Styles */
+/* ------------------------------- tool button ----------------------------- */
+
 .tool-button {
-  display: flex;
+  position: relative;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 2px;
-  padding: 4px 6px;
-  border: 1px solid #d1d5db;
-  border-radius: 4px;
-  background-color: #f9fafb;
-  cursor: pointer;
-  font-size: 11px;
-  color: #374151;
-  transition: all 0.15s ease-in-out;
+  gap: 6px;
+  min-width: 36px;
+  height: 36px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--tb-text-muted);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  text-decoration: none;
   white-space: nowrap;
-  font-weight: 500;
-  font-family: 'Open Sans', Arial, sans-serif;
-  min-height: 24px;
-  min-width: 24px;
+  transition: background-color var(--tb-fast) var(--tb-ease), color var(--tb-fast) var(--tb-ease),
+    box-shadow var(--tb-fast) var(--tb-ease), transform var(--tb-fast) var(--tb-ease);
 }
 
-/* Display Mode Variations */
-.tool-button.icons {
-  min-width: 24px;
-  padding: 4px 6px;
+.tool-button:hover:not(:disabled) {
+  background: var(--tb-hover);
+  color: var(--tb-text);
 }
 
-.tool-button.icons-text {
-  min-width: auto;
-  padding: 4px 8px;
-  gap: 4px;
-}
-
-.tool-button.text {
-  min-width: auto;
-  padding: 4px 8px;
-}
-
-.tool-button.text .tool-icon {
-  display: none;
-}
-
-.tool-label {
-  font-size: 11px;
-  font-weight: 500;
-}
-
-.tool-button:not(:disabled):not(.active):hover {
-  background-color: #f3f4f6;
-  border-color: #9ca3af;
-  transform: translateY(-1px);
-}
-
-.tool-button.active {
-  background-color: #3b82f6;
-  color: white;
-  border-color: #2563eb;
-  box-shadow: 0 1px 2px rgba(59, 130, 246, 0.3);
-}
-
-.tool-button.active:hover {
-  background-color: #2563eb;
-  transform: translateY(-1px);
-}
-
-.tool-button.active .tool-icon {
-  stroke: white;
+.tool-button:active:not(:disabled) {
+  background: var(--tb-pressed);
+  transform: scale(0.95);
 }
 
 .tool-button:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
+  opacity: 0.36;
 }
 
-/* Action Button Styling */
-.action-button {
-  background-color: #fff;
-  border-color: #e5e7eb;
+.tool-button.is-active,
+.tool-button.is-active:hover {
+  background: var(--tb-accent);
+  color: var(--tb-on-accent);
+  box-shadow: 0 2px 8px -2px color-mix(in srgb, var(--tb-accent) 60%, transparent);
 }
 
-.action-button:not(:disabled):hover {
-  background-color: #f9fafb;
-  border-color: #d1d5db;
+.tool-button[aria-expanded='true']:not(.is-active) {
+  background: var(--tb-pressed);
+  color: var(--tb-text);
 }
 
-/* Download Button Styling - Always Green */
-.download-button {
-  background-color: #10b981 !important;
-  color: white !important;
-  border-color: #059669 !important;
-  font-weight: 600;
-  padding: 4px 8px;
+.tool-button-icon {
+  display: inline-flex;
 }
 
-.download-button:hover {
-  background-color: #10b981 !important;
-  color: white !important;
-  border-color: #059669 !important;
-  transform: translateY(-1px);
+/* A small corner mark on buttons that open a menu of choices. */
+.tool-button.has-caret::before {
+  content: '';
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  border: 3px solid transparent;
+  border-right-color: currentColor;
+  border-bottom-color: currentColor;
+  opacity: 0.55;
 }
 
-.download-button:active {
-  background-color: #10b981 !important;
-  color: white !important;
+/* ----------------------------- display modes ----------------------------- */
+
+/* Icons only: names appear on hover. */
+.top-bar[data-display='icons'] .tool-button-label {
+  display: none;
 }
 
-/* Settings Button Styling - No hover color change */
-.settings-button {
-  background-color: #374151 !important;
-  color: white !important;
-  border-color: #1f2937 !important;
+.top-bar[data-display='icons'] .tool-button {
+  padding: 0;
 }
 
-.settings-button:hover {
-  background-color: #374151 !important;
-  color: white !important;
-  border-color: #1f2937 !important;
-  transform: translateY(-1px);
+/* Icons + labels: the name sits under each icon. */
+.top-bar[data-display='icons-text'] .tool-button {
+  flex-direction: column;
+  gap: 4px;
+  min-width: 50px;
+  height: 48px;
+  padding: 0 6px;
 }
 
-.settings-button:active {
-  background-color: #374151 !important;
-  color: white !important;
-  border-color: #1f2937 !important;
+.top-bar[data-display='icons-text'] .tool-button-label {
+  font-size: 10.5px;
+  letter-spacing: 0.01em;
 }
 
-.tool-icon {
-  stroke-width: 2;
-  flex-shrink: 0;
+/* Labels only. */
+.top-bar[data-display='text'] .tool-button-icon {
+  display: none;
 }
 
-/* Dropdown Styles - Fixed High Z-Index */
-.dropdown-container {
-  position: relative;
-  display: inline-block;
+.top-bar[data-display='text'] .tool-button {
+  padding: 0 11px;
 }
 
-.dropdown-trigger {
-  position: relative;
+.top-bar[data-display='text'] .tool-button.has-caret {
+  padding-right: 15px;
 }
 
-.dropdown-menu {
-  position: fixed; /* Changed from absolute to fixed */
-  z-index: 999999; /* Very high z-index */
-  min-width: 180px;
-  background-color: #ffffff;
-  border: 1px solid #e5e7eb;
-  border-radius: 6px;
-  box-shadow: 0 8px 16px -4px rgba(0, 0, 0, 0.12), 0 4px 6px -2px rgba(0, 0, 0, 0.08);
-  margin-bottom: 4px;
-  padding: 4px 0;
-  max-height: 300px;
-  overflow-y: auto;
-  font-family: 'Open Sans', Arial, sans-serif;
-  display: block; /* Ensure it's displayed */
+/* -------------------------------- tooltips ------------------------------- */
+
+@media (hover: hover) {
+  .tool-button[data-tip]::after {
+    content: attr(data-tip);
+    position: absolute;
+    top: calc(100% + 8px);
+    left: 50%;
+    z-index: var(--z-popover);
+    padding: 5px 9px;
+    border-radius: 7px;
+    background: #0f172a;
+    color: #f8fafc;
+    box-shadow: var(--tb-shadow-md);
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0;
+    white-space: nowrap;
+    opacity: 0;
+    pointer-events: none;
+    transform: translate(-50%, -3px);
+    transition: opacity var(--tb-fast) var(--tb-ease), transform var(--tb-fast) var(--tb-ease);
+  }
+
+  .tool-button[data-tip]:hover::after,
+  .tool-button[data-tip]:focus-visible::after {
+    opacity: 1;
+    transform: translate(-50%, 0);
+    transition-delay: 380ms;
+  }
+
+  /* An open menu already says what the button is. */
+  .tool-button[aria-expanded='true']::after {
+    display: none;
+  }
+
+  /* Buttons at the right-hand edge anchor their tooltip to the right, so it
+     cannot run off the screen. */
+  .tool-group-end .tool-button[data-tip]::after {
+    right: 0;
+    left: auto;
+    transform: translate(0, -3px);
+  }
+
+  .tool-group-end .tool-button[data-tip]:hover::after,
+  .tool-group-end .tool-button[data-tip]:focus-visible::after {
+    transform: translate(0, 0);
+  }
+
+  :root[data-theme='dark'] .tool-button[data-tip]::after {
+    background: #e8edf5;
+    color: #0f172a;
+  }
 }
 
-.shapes-dropdown {
-  min-width: 140px;
-}
+/* ------------------------------- second row ------------------------------ */
 
-.download-dropdown {
-  min-width: 200px;
-}
-
-.dropdown-item {
+.options-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  width: 100%;
-  padding: 6px 12px;
-  border: none;
-  background: none;
-  text-align: left;
-  font-size: 11px;
-  color: #374151;
-  cursor: pointer;
-  transition: background-color 0.15s ease-in-out;
-  font-weight: 500;
-  font-family: 'Open Sans', Arial, sans-serif;
+  gap: 12px;
+  height: 46px;
+  padding: 0 calc(12px + env(safe-area-inset-right, 0px)) 0 calc(12px + env(safe-area-inset-left, 0px));
+  border-top: 1px solid var(--tb-border);
+  background: var(--tb-surface-sunken);
 }
 
-.dropdown-item:hover {
-  background-color: #f3f4f6;
+.options-scroll {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 18px;
+  min-width: 0;
+  height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
 }
 
-.dropdown-item.active {
-  background-color: #3b82f6;
-  color: white;
+.options-scroll::-webkit-scrollbar {
+  display: none;
 }
 
-.dropdown-item.active .tool-icon {
-  stroke: white;
+.option-group {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
 }
 
-.dropdown-section {
-  padding: 2px 0;
-}
-
-.dropdown-section:not(:last-child) {
-  border-bottom: 1px solid #e5e7eb;
-  margin-bottom: 4px;
-  padding-bottom: 4px;
-}
-
-.dropdown-section-title {
-  padding: 3px 12px;
-  font-size: 10px;
-  font-weight: 700;
-  color: #6b7280;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  background-color: #f9fafb;
-  margin: 0 0 2px 0;
-  font-family: 'Open Sans', Arial, sans-serif;
-}
-
-/* Settings Panel Styles */
-.settings-panel {
-  position: fixed; /* Changed from absolute to fixed */
-  z-index: 999999; /* Very high z-index */
-  width: 280px;
-  background-color: #ffffff;
-  border: 1px solid #e5e7eb;
-  border-radius: 8px;
-  box-shadow: 0 12px 24px -4px rgba(0, 0, 0, 0.15), 0 6px 12px -2px rgba(0, 0, 0, 0.1);
-  font-family: 'Open Sans', Arial, sans-serif;
-  display: block; /* Ensure it's displayed */
-}
-
-.settings-header {
-  padding: 12px 16px;
-  border-bottom: 1px solid #e5e7eb;
-  background-color: #f9fafb;
-  border-radius: 8px 8px 0 0;
-}
-
-.settings-header h3 {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-  color: #1f2937;
-  font-family: 'Open Sans', Arial, sans-serif;
-}
-
-.settings-content {
-  padding: 16px;
-}
-
-.setting-group {
-  margin-bottom: 16px;
-}
-
-.setting-group:last-child {
-  margin-bottom: 0;
-}
-
-.setting-label {
-  display: block;
+.option-label {
+  color: var(--tb-text-faint);
   font-size: 12px;
   font-weight: 600;
-  color: #374151;
-  margin-bottom: 8px;
-  font-family: 'Open Sans', Arial, sans-serif;
+  white-space: nowrap;
 }
 
-.radio-group {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+.option-count {
+  flex: 0 0 auto;
+  color: var(--tb-accent);
+  font-size: 12.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
-.radio-option {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  font-size: 11px;
-  color: #374151;
-  font-family: 'Open Sans', Arial, sans-serif;
-}
-
-.radio-option input[type="radio"] {
+.option-hint {
+  flex: 0 1 auto;
   margin: 0;
-  width: 14px;
-  height: 14px;
-  cursor: pointer;
+  overflow: hidden;
+  color: var(--tb-text-faint);
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.radio-option:hover {
-  color: #1f2937;
-}
-
-.settings-footer {
-  padding: 12px 16px;
-  border-top: 1px solid #e5e7eb;
+.swatch-row,
+.chip-row {
   display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  background-color: #f9fafb;
-  border-radius: 0 0 8px 8px;
-}
-
-.settings-btn {
-  padding: 6px 12px;
-  border-radius: 4px;
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: all 0.15s ease-in-out;
-  font-family: 'Open Sans', Arial, sans-serif;
-  border: 1px solid;
-}
-
-.cancel-btn {
-  background-color: #ffffff;
-  color: #374151;
-  border-color: #d1d5db;
-}
-
-.cancel-btn:hover {
-  background-color: #f9fafb;
-  border-color: #9ca3af;
-}
-
-.ok-btn {
-  background-color: #3b82f6;
-  color: white;
-  border-color: #2563eb;
-}
-
-.ok-btn:hover {
-  background-color: #2563eb;
-  border-color: #1d4ed8;
-}
-
-/* Color Palette - 50% Smaller */
-.color-palette {
-  display: flex;
+  flex: 0 0 auto;
   align-items: center;
-  gap: 3px;
-  flex-wrap: wrap;
+  gap: 5px;
 }
 
-.color-button {
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  border: 2px solid #e5e7eb;
-  cursor: pointer;
-  transition: all 0.2s ease-in-out;
-  box-shadow: 0 1px 2px rgba(0,0,0,0.1);
+/* -------------------------------- swatches ------------------------------- */
+
+.swatch {
   position: relative;
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid rgba(15, 23, 42, 0.18);
+  border-radius: 50%;
+  background: var(--swatch, #ffffff);
+  cursor: pointer;
+  transition: transform var(--tb-fast) var(--tb-ease), box-shadow var(--tb-fast) var(--tb-ease);
 }
 
-.color-button:hover {
-  transform: scale(1.1);
-  border-color: #9ca3af;
-  box-shadow: 0 1px 3px rgba(0,0,0,0.15);
+:root[data-theme='dark'] .swatch {
+  border-color: rgba(255, 255, 255, 0.28);
 }
 
-.color-button.active {
-  border-color: #3b82f6;
-  box-shadow: 0 0 0 1px white, 0 0 0 3px #3b82f6;
-  transform: scale(1.05);
+.swatch:hover {
+  transform: scale(1.12);
 }
 
-.fill-button {
-  border-radius: 3px !important;
+.swatch:active {
+  transform: scale(0.94);
 }
 
-/* Line Width Selection - 50% Smaller */
-.line-width-selection {
-  display: flex;
+.swatch.is-selected {
+  box-shadow: 0 0 0 2px var(--tb-surface-sunken), 0 0 0 4px var(--tb-accent);
+}
+
+/* "No fill": a white disc with a red stroke through it. */
+.swatch.is-none {
+  background:
+    linear-gradient(to top right, transparent calc(50% - 1px), #d90429 calc(50% - 1px), #d90429 calc(50% + 1px), transparent calc(50% + 1px)),
+    #ffffff;
+}
+
+.swatch-custom {
+  overflow: hidden;
+  background: conic-gradient(#d90429, #d9480f, #e9b949, #06865f, #0077b6, #7209b7, #c2255c, #d90429);
+}
+
+.swatch-custom.is-selected {
+  background: var(--swatch);
+}
+
+.swatch-custom input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.swatch-custom:focus-within {
+  outline: 2px solid var(--tb-accent);
+  outline-offset: 2px;
+}
+
+/* ---------------------------------- chips -------------------------------- */
+
+.chip {
+  display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
-  gap: 3px;
-}
-
-.line-width-button {
-  min-width: 22px;
   justify-content: center;
-  padding: 4px 5px;
+  gap: 6px;
+  min-width: 32px;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--tb-border);
+  border-radius: 8px;
+  background: var(--tb-surface);
+  color: var(--tb-text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background-color var(--tb-fast) var(--tb-ease), border-color var(--tb-fast) var(--tb-ease),
+    color var(--tb-fast) var(--tb-ease), transform var(--tb-fast) var(--tb-ease);
 }
 
-.line-preview {
-  border-radius: 2px !important;
+.chip:hover {
+  border-color: var(--tb-border-strong);
+  background: var(--tb-hover);
+  color: var(--tb-text);
 }
 
-/* Font Size Selection - 50% Smaller */
-.font-size-selection {
-  display: flex;
+.chip:active {
+  transform: scale(0.96);
+}
+
+.chip.is-selected {
+  border-color: var(--tb-accent);
+  background: var(--tb-accent-soft);
+  color: var(--tb-accent-soft-text);
+}
+
+.chip.is-danger:hover {
+  border-color: var(--tb-danger);
+  background: var(--tb-danger-soft);
+  color: var(--tb-danger);
+}
+
+.chip-dot {
+  width: 32px;
+  padding: 0;
+}
+
+.width-dot {
+  display: block;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* ------------------------------- save status ----------------------------- */
+
+.save-status {
+  display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
-  gap: 3px;
+  gap: 6px;
+  color: var(--tb-text-faint);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
 }
 
-.font-size-button {
-  min-width: 30px;
-  justify-content: center;
-  padding: 4px 6px;
-  font-size: 10px;
+.save-status.is-saved svg {
+  color: var(--tb-success);
 }
 
-.text-list-selection {
-  display: flex;
-  align-items: center;
-  gap: 3px;
+.save-status.is-failed {
+  color: var(--tb-danger);
+  font-weight: 600;
 }
 
-.text-list-button {
-  min-width: auto;
-  justify-content: center;
-  padding: 4px 6px;
+.spin {
+  animation: spin 900ms linear infinite;
 }
 
-/* Responsive Design */
-@media (max-width: 1024px) {
-  .main-toolbar {
-    flex-wrap: wrap;
-    gap: 4px;
-  }
-  
-  .download-settings-group {
-    margin-left: 0;
-    order: 1;
-    width: 100%;
-    justify-content: flex-end;
-  }
-  
-  .main-tools {
-    order: 0;
-    width: 100%;
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.popover-wide {
+  min-width: 268px;
+}
+
+/* ------------------------------- small screens --------------------------- */
+
+/* Narrower windows: the tagline folds onto two lines under the name instead
+   of pushing the tools onto another row. */
+@media (max-width: 1280px) {
+  .brand-tagline {
+    max-width: 150px;
+    white-space: normal;
+    text-wrap: balance;
   }
 }
 
-@media (max-width: 768px) {
-  .toolbar-wrapper {
-    margin: 3px;
-    padding: 4px;
+@media (max-width: 900px) {
+  .save-status span {
+    display: none;
   }
-  
-  .main-toolbar {
-    flex-direction: column;
-    align-items: stretch;
+}
+
+/* Phones: the tools become one row you swipe sideways, so the toolbar never
+   takes more than a strip off the top of a small screen. Menus are drawn
+   outside the bar, so nothing they contain can be cut off by the scrolling. */
+@media (max-width: 640px) {
+  /* The name and tagline move onto the empty board, where there is room. */
+  .brand-text {
+    display: none;
+  }
+
+  .brand {
+    margin-right: 0;
+  }
+
+  .top-bar-main {
+    flex-wrap: nowrap;
     gap: 6px;
-  }
-  
-  .main-tools {
-    justify-content: center;
-    width: 100%;
-  }
-  
-  .download-settings-group {
-    margin-left: 0;
-    align-self: center;
-    width: auto;
-  }
-  
-  .tool-button {
-    padding: 6px 8px;
-    font-size: 10px;
-  }
-  
-  .dropdown-menu {
-    min-width: 160px;
-  }
-  
-  .download-dropdown,
-  .settings-panel {
-    right: auto;
-    left: 50%;
-    transform: translateX(-50%);
-  }
-  
-  .color-button {
-    width: 16px;
-    height: 16px;
-  }
-  
-  .separator {
-    height: 16px;
-  }
-  
-  .options-label {
-    font-size: 10px;
+    padding-top: 5px;
+    padding-bottom: 5px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    overscroll-behavior-x: contain;
+    /* Fades the right-hand edge to show there is more to swipe to. */
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
   }
 
-  .settings-panel {
-    width: 260px;
+  .top-bar-main::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tool-group {
+    flex: 0 0 auto;
+    flex-wrap: nowrap;
+  }
+
+  .tool-group-push {
+    margin-left: 0;
+  }
+
+  .tool-group-end {
+    margin-right: 20px;
+  }
+
+  /* A tooltip would be clipped by the scrolling row. */
+  .tool-button[data-tip]::after {
+    display: none;
   }
 }
 
-@media (max-width: 480px) {
-  .main-tools {
-    gap: 2px;
-  }
-  
+/* Fingers need bigger targets than a mouse pointer does. */
+@media (pointer: coarse) {
   .tool-button {
-    padding: 4px 6px;
-    font-size: 10px;
-    gap: 2px;
-    min-width: 20px;
-    min-height: 20px;
-  }
-  
-  .options-label {
-    font-size: 9px;
-  }
-  
-  .color-button {
-    width: 14px;
-    height: 14px;
-  }
-  
-  .tool-group {
-    gap: 2px;
-  }
-  
-  .separator {
-    margin: 0 2px;
+    min-width: 42px;
+    height: 42px;
   }
 
-  .settings-panel {
-    width: 240px;
+  .top-bar[data-display='icons-text'] .tool-button {
+    height: 52px;
+  }
+
+  .swatch {
+    width: 28px;
+    height: 28px;
+  }
+
+  .chip {
+    min-width: 36px;
+    height: 34px;
   }
 }

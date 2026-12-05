@@ -1,51 +1,129 @@
 /* src/Canvas.css */
+
 .canvas-wrapper {
-  flex-grow: 1;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  padding: 15px;
+  position: absolute;
+  inset: 0;
   overflow: hidden;
-  width: 100%;
-  position: relative;
-  background-color: #f8fafc;
-}
+  /* The paper is always light, like a real whiteboard, in either theme. */
+  background: #ffffff;
 
-#main-canvas {
-  background-color: #ffffff;
-  border: 1px solid #d1d5db;
-  border-radius: 8px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
-  display: block;
-  max-width: 100%;
-  max-height: 100%;
+  /* The board handles every gesture itself: without this the browser would
+     scroll or zoom the page instead of drawing. */
   touch-action: none;
-
-  /* Width and height are set dynamically by JavaScript */
-  image-rendering: auto;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
-/* High DPI display optimizations */
-@media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 192dpi) {
-  #main-canvas {
-    image-rendering: -webkit-optimize-contrast;
-    image-rendering: optimize-contrast;
+.board-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+  /* Only the live layer takes input; the two beneath are paint surfaces. */
+  pointer-events: none;
+}
+
+.board-layer-live {
+  pointer-events: auto;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+/* ------------------------------ empty board ------------------------------ */
+
+.board-hint {
+  position: absolute;
+  top: 44%;
+  left: 50%;
+  width: min(440px, calc(100% - 48px));
+  transform: translate(-50%, -50%);
+  text-align: center;
+  color: #64748b;
+  pointer-events: none;
+  animation: board-hint-in 420ms var(--tb-ease) both;
+}
+
+.board-hint-brand {
+  display: none;
+  margin: 0 0 14px;
+  color: #0f766e;
+  font-size: 13px;
+  font-weight: 600;
+  text-wrap: balance;
+}
+
+.board-hint-title {
+  margin: 0;
+  color: #1e293b;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+
+.board-hint-subtitle {
+  margin: 6px 0 20px;
+  font-size: 14px;
+  text-wrap: balance;
+}
+
+.board-hint-keys {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px 18px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+}
+
+.board-hint-keys li {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+/* The hint sits on the paper, so its keys stay light in the dark theme too. */
+.board-hint kbd {
+  border-color: #cbd5e1;
+  background: #ffffff;
+  color: #475569;
+}
+
+@keyframes board-hint-in {
+  from { opacity: 0; transform: translate(-50%, calc(-50% + 8px)); }
+  to { opacity: 1; transform: translate(-50%, -50%); }
+}
+
+/* --------------------------------- zoom ---------------------------------- */
+
+.zoom-controls {
+  position: absolute;
+  right: calc(14px + env(safe-area-inset-right, 0px));
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  z-index: var(--z-board-ui);
+}
+
+@media (max-width: 640px) {
+  /* The page controls take the bottom edge on a phone; zoom sits above them. */
+  .zoom-controls {
+    bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* The toolbar has no room for the name and tagline on a phone. */
+  .board-hint-brand {
+    display: block;
   }
 }
 
-/* Responsive canvas wrapper */
-@media (max-width: 768px) {
-  .canvas-wrapper {
-    padding: 10px;
+@media (max-width: 560px) {
+  .board-hint-title {
+    font-size: 18px;
   }
-}
 
-@media (max-width: 480px) {
-  .canvas-wrapper {
-    padding: 5px;
-  }
-  
-  #main-canvas {
-    border-radius: 6px;
+  .board-hint-keys li:nth-child(n + 4) {
+    display: none;
   }
 }

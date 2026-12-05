@@ -1,1793 +1,1348 @@
 // src/Canvas.js
-import React, { useRef, useEffect, useState, useImperativeHandle, forwardRef, useCallback } from 'react';
+//
+// The drawing surface: three stacked canvases and the pointer handling that
+// drives them.
+//
+//   paper  the board background (grid, ruled lines, ...). Repainted only when
+//          the paper or the view changes.
+//   ink    every committed element. The eraser cuts through this layer alone,
+//          so it can never remove the paper underneath.
+//   live   whatever is in flight: the stroke under the pointer, a shape being
+//          dragged out, the selection outline, the laser. It also receives all
+//          pointer input.
+//
+// Painting is imperative and driven by refs. Routing a stroke through React
+// state would re-render the component — and repaint every element — on every
+// frame, which is exactly what makes a whiteboard feel sluggish as it fills up.
+
+import React, {
+  useRef, useEffect, useLayoutEffect, useState, useImperativeHandle, forwardRef, useCallback
+} from 'react';
 import './Canvas.css';
+import { drawBoardBackground, BOARD_BACKGROUND_COLOR, getSnapSpacing, snapToGrid } from './boardBackgrounds';
+import { createElementId } from './board/elementId';
+import { expandToGroups } from './board/groups';
+import {
+  SHAPE_TYPES, buildStickyElement, getElementBounds, getContentBounds,
+  unionBounds, pointInBounds, findElementAt, getElementsInRect, translateElement, hitTestHandle,
+  resizeElement, moveEndpoint, angleFromCenter, snapToAngle, buildShapeElement, resetMeasurements
+} from './canvas/geometry';
+import {
+  drawElement, drawElements, drawSelectionChrome, drawMarquee, drawLaserTrail, drawRemoteCursors,
+  paintPressurePieces, applyStrokeStyle, resetRenderCaches, ROTATE_HANDLE_OFFSET
+} from './canvas/renderElements';
+import ZoomControls from './ZoomControls';
+import BoardHint from './BoardHint';
 
-const STICKY_NOTE_WIDTH = 150;
-const STICKY_NOTE_HEIGHT = 100;
+const MIN_ZOOM = 0.2;
+const MAX_ZOOM = 5;
+const ZOOM_BUTTON_STEP = 1.25;
+const WHEEL_ZOOM_SENSITIVITY = 0.006;
+const MAX_WHEEL_ZOOM_DELTA = 60;
+const WHEEL_LINE_HEIGHT = 16;
+const FIT_PADDING = 72;
+const MAX_FIT_ZOOM = 2;
+const DEFAULT_VIEW = { scale: 1, x: 0, y: 0 };
 
-// Image handle constants for Canva-style controls
-const HANDLE_SIZE = 10;
-const ROTATION_HANDLE_OFFSET = 25;
+// Distances below are in screen pixels and are divided by the zoom level
+// before being compared with board coordinates.
+const HIT_TOLERANCE = 6;
+const MOUSE_HANDLE_RADIUS = 10;
+const TOUCH_HANDLE_RADIUS = 18;
+const DRAG_THRESHOLD = 3;
+const MIN_SHAPE_SIZE = 5;
+// Stylus input arrives at up to 240Hz; samples closer than this add repaint
+// cost without adding visible detail.
+const MIN_POINT_DISTANCE = 0.7;
+
+const DOUBLE_CLICK_MS = 350;
+// A second finger this soon after the first means "pinch", not "resting palm".
+const PINCH_TAKEOVER_MS = 350;
+const CURSOR_EMIT_INTERVAL_MS = 50;
+const ROTATION_SNAP_DEGREES = 15;
+const COORDINATE_PRECISION = 100;
+
+const DRAW_TOOLS = ['pen', 'highlighter', 'eraser'];
+const STROKE_WIDTH_FACTOR = { pen: 1, highlighter: 3, eraser: 1.5 };
+// Bit set in `buttons` while the eraser end of a stylus is in contact.
+const PEN_ERASER_BUTTON = 32;
+
+// Laser pointer: an ephemeral trail for pointing during instruction. It never
+// becomes an element and never enters undo history.
+const LASER_TRAIL_MS = 900;
+
+const MAX_CURSOR_SIZE = 96;
+const MIN_ERASER_CURSOR = 8;
 const PRECISE_LINE_CURSOR = `url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'><path d='M12 0v24M0 12h24' stroke='black' stroke-width='1'/><circle cx='12' cy='12' r='1.5' fill='black'/></svg>") 12 12, crosshair`;
+const LASER_CURSOR = `url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'><circle cx='6' cy='6' r='2' fill='rgba(255,45,85,0.9)'/></svg>") 6 6, crosshair`;
+const RESIZE_CURSORS = { nw: 'nwse-resize', se: 'nwse-resize', ne: 'nesw-resize', sw: 'nesw-resize' };
 
-const Canvas = forwardRef(({
-  selectedTool, strokeColor, fillColor, lineWidth, fontSize, textListType, stickyNoteColor, elements,
-  onDrawingOrElementComplete,
-  updateElementsAndHistory,
-  editingElementId,
-  activateStickyNoteEditing,
-  activateTextEditing,
-  onTextCanvasClickWhileEditing,
-  onCursorMove,
-  remoteCursors
-}, ref) => {
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+const roundCoordinate = (value) => Math.round(value * COORDINATE_PRECISION) / COORDINATE_PRECISION;
 
-  const canvasRef = useRef(null);
-  const contextRef = useRef(null);
-  const devicePixelRatioRef = useRef(1);
+/** A circle the size of the eraser, so you can see what a stroke will remove. */
+const eraserCursor = (diameter) => {
+  const size = Math.round(clamp(diameter, MIN_ERASER_CURSOR, MAX_CURSOR_SIZE)) + 2;
+  const half = size / 2;
+  return `url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='${size}' height='${size}' viewBox='0 0 ${size} ${size}'><circle cx='${half}' cy='${half}' r='${half - 1}' fill='rgba(255,255,255,0.7)' stroke='black' stroke-width='1'/></svg>") ${half} ${half}, crosshair`;
+};
 
-  const [isDrawing, setIsDrawing] = useState(false);
-  const [currentPath, setCurrentPath] = useState([]);
+const isTypingTarget = (node) =>
+  Boolean(node) && (node.tagName === 'TEXTAREA' || node.tagName === 'INPUT' || node.isContentEditable);
 
-  const [draggingElement, setDraggingElement] = useState(null);
-  const [draggedElementsPositions, setDraggedElementsPositions] = useState({}); // New state for real-time positions
-  const [isResizingCanvas, setIsResizingCanvas] = useState(false);
+const isControlTarget = (node) =>
+  Boolean(node) && ['BUTTON', 'A', 'SELECT', 'SUMMARY'].includes(node.tagName);
 
-  const [shapeStartPoint, setShapeStartPoint] = useState(null);
-  const [currentShape, setCurrentShape] = useState(null);
+const Canvas = forwardRef((props, ref) => {
+  const {
+    selectedTool, lineWidth, elements, boardBackground, pageId, editingElementId, remoteCursors
+  } = props;
 
-  const [selectedElements, setSelectedElements] = useState([]);
-  const [selectionRect, setSelectionRect] = useState(null);
-  const [isSelecting, setIsSelecting] = useState(false);
+  const wrapperRef = useRef(null);
+  const paperCanvasRef = useRef(null);
+  const inkCanvasRef = useRef(null);
+  const liveCanvasRef = useRef(null);
+  const contextsRef = useRef({ paper: null, ink: null, live: null });
+  const sizeRef = useRef({ width: 0, height: 0, dpr: 1 });
 
-  const [mousePosition, setMousePosition] = useState({ x: 0, y: 0 });
+  // getBoundingClientRect() forces layout, so it is measured once per gesture
+  // rather than once per pointer move (120-240 times a second on a tablet).
+  const rectRef = useRef(null);
+
+  // Pointer handlers and animation frames outlive the render that created
+  // them, so they read props and gesture state from refs. Reading state inside
+  // a handler would silently use stale values and drop fast input.
+  const latestRef = useRef(props);
+  const viewRef = useRef(DEFAULT_VIEW);
+  const viewsByPageRef = useRef(new Map());
+  const currentPageRef = useRef(pageId);
+  const interactionRef = useRef(null);
+  const previewRef = useRef(null);
+  const selectionRef = useRef([]);
+  const hoverCursorRef = useRef(null);
+  const isSpaceHeldRef = useRef(false);
+  const laserTrailRef = useRef([]);
+  const lastClickRef = useRef(null);
   const lastCursorEmitRef = useRef(0);
-  const mousePositionRef = useRef({ x: 0, y: 0 });
 
-  // Image manipulation states
-  const imageCacheRef = useRef({});
-  const [resizingImage, setResizingImage] = useState(null); // { id, handle, startX, startY, startWidth, startHeight }
-  const [rotatingImage, setRotatingImage] = useState(null); // { id, startAngle, startRotation }
-  const currentPathRef = useRef([]);
-  const draggedElementsPositionsRef = useRef({});
-  const rafUpdateRef = useRef(null);
-  const pendingVisualUpdatesRef = useRef({});
+  // Only one pointer may drive the board at a time. Tracking the active one is
+  // what gives palm rejection (a resting hand lands as a second `touch`
+  // pointer) and stops a two-finger gesture from drawing two strokes.
+  const activePointerRef = useRef(null);
+  const touchPointsRef = useRef(new Map());
 
-  const scheduleVisualUpdate = useCallback((updates) => {
-    pendingVisualUpdatesRef.current = {
-      ...pendingVisualUpdatesRef.current,
-      ...updates
-    };
+  const dirtyRef = useRef({ paper: false, ink: false, live: false });
+  const frameRef = useRef(null);
 
-    if (rafUpdateRef.current !== null) return;
+  const [zoomPercent, setZoomPercent] = useState(100);
+  const [isGestureActive, setIsGestureActive] = useState(false);
 
-    rafUpdateRef.current = requestAnimationFrame(() => {
-      rafUpdateRef.current = null;
-      const pending = pendingVisualUpdatesRef.current;
-      pendingVisualUpdatesRef.current = {};
-      const hasOwn = Object.prototype.hasOwnProperty;
+  useLayoutEffect(() => {
+    latestRef.current = props;
+  });
 
-      if (hasOwn.call(pending, 'mousePosition')) {
-        setMousePosition(pending.mousePosition);
-      }
-      if (pending.currentPathDirty) {
-        setCurrentPath([...currentPathRef.current]);
-      } else if (hasOwn.call(pending, 'currentPath')) {
-        setCurrentPath(pending.currentPath);
-      }
-      if (hasOwn.call(pending, 'selectionRect')) {
-        setSelectionRect(pending.selectionRect);
-      }
-      if (hasOwn.call(pending, 'draggedElementsPositions')) {
-        setDraggedElementsPositions(pending.draggedElementsPositions);
-      }
-    });
-  }, []);
+  /* -------------------------------- painting ------------------------------- */
 
-  useEffect(() => {
-    return () => {
-      if (rafUpdateRef.current !== null) {
-        cancelAnimationFrame(rafUpdateRef.current);
-      }
-    };
-  }, []);
-
-  // High-resolution canvas setup
-  const setupHighResCanvas = (canvas, context) => {
-    const rect = canvas.getBoundingClientRect();
-    const devicePixelRatio = window.devicePixelRatio || 1;
-    devicePixelRatioRef.current = devicePixelRatio;
-
-    // Set the actual size in memory (scaled up for high DPI)
-    canvas.width = rect.width * devicePixelRatio;
-    canvas.height = rect.height * devicePixelRatio;
-
-    // Scale the canvas back down using CSS
-    canvas.style.width = rect.width + 'px';
-    canvas.style.height = rect.height + 'px';
-
-    // Scale the drawing context so everything draws at the correct size
-    context.scale(devicePixelRatio, devicePixelRatio);
-
-    // Set context properties for crisp rendering
-    context.imageSmoothingEnabled = true;
-    context.imageSmoothingQuality = 'high';
-    context.textBaseline = 'top';
-    context.textAlign = 'left';
-    context.lineCap = 'round';
-    context.lineJoin = 'round';
-
-    return devicePixelRatio;
+  const setScreenTransform = (context) => {
+    const { dpr } = sizeRef.current;
+    context.setTransform(dpr, 0, 0, dpr, 0, 0);
   };
 
-  useImperativeHandle(ref, () => ({
-    getSelectedElements: () => {
-      return elements.filter(el => selectedElements.includes(el.id));
-    },
-
-    clearSelection: () => {
-      setSelectedElements([]);
-    },
-
-    selectAll: () => {
-      setSelectedElements(elements.map(el => el.id));
-    },
-
-    downloadAsPNG: (scale = 1) => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-
-      const rect = canvas.getBoundingClientRect();
-      const exportScale = scale * (window.devicePixelRatio || 1);
-
-      // Create high-resolution offscreen canvas
-      const offscreenCanvas = document.createElement('canvas');
-      offscreenCanvas.width = rect.width * exportScale;
-      offscreenCanvas.height = rect.height * exportScale;
-
-      const offscreenCtx = offscreenCanvas.getContext('2d');
-      offscreenCtx.scale(exportScale, exportScale);
-
-      // Set high-quality rendering properties
-      offscreenCtx.imageSmoothingEnabled = true;
-      offscreenCtx.imageSmoothingQuality = 'high';
-      offscreenCtx.textBaseline = 'top';
-      offscreenCtx.textAlign = 'left';
-      offscreenCtx.lineCap = 'round';
-      offscreenCtx.lineJoin = 'round';
-
-      // Fill with white background
-      offscreenCtx.fillStyle = '#FFFFFF';
-      offscreenCtx.fillRect(0, 0, rect.width, rect.height);
-
-      // Redraw all elements at high resolution
-      redrawAllElements(offscreenCtx, rect.width, rect.height, true);
-
-      // Download the image
-      offscreenCanvas.toBlob((blob) => {
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = `teachbound-whiteboard-${scale}x.png`;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        URL.revokeObjectURL(url);
-      }, 'image/png', 1.0);
-    },
-
-    downloadAsPDF: () => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-
-      // Create a new window for printing
-      const printWindow = window.open('', '_blank');
-      const rect = canvas.getBoundingClientRect();
-
-      // Create high-resolution canvas for PDF
-      const pdfCanvas = document.createElement('canvas');
-      const pdfScale = 2; // High resolution for PDF
-      pdfCanvas.width = rect.width * pdfScale;
-      pdfCanvas.height = rect.height * pdfScale;
-
-      const pdfCtx = pdfCanvas.getContext('2d');
-      pdfCtx.scale(pdfScale, pdfScale);
-
-      // Set high-quality rendering properties
-      pdfCtx.imageSmoothingEnabled = true;
-      pdfCtx.imageSmoothingQuality = 'high';
-      pdfCtx.textBaseline = 'top';
-      pdfCtx.textAlign = 'left';
-      pdfCtx.lineCap = 'round';
-      pdfCtx.lineJoin = 'round';
-
-      // Fill with white background
-      pdfCtx.fillStyle = '#FFFFFF';
-      pdfCtx.fillRect(0, 0, rect.width, rect.height);
-
-      // Redraw all elements
-      redrawAllElements(pdfCtx, rect.width, rect.height, true);
-
-      // Get the image data
-      const imageDataUrl = pdfCanvas.toDataURL('image/png', 1.0);
-
-      // Create HTML content for PDF printing
-      const htmlContent = `
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <title>Teach Bound Whiteboard</title>
-          <style>
-            @page {
-              margin: 0;
-              size: A4 landscape;
-            }
-            body {
-              margin: 0;
-              padding: 0;
-              display: flex;
-              justify-content: center;
-              align-items: center;
-              min-height: 100vh;
-              background: white;
-            }
-            img {
-              max-width: 100%;
-              max-height: 100vh;
-              object-fit: contain;
-            }
-            @media print {
-              body {
-                background: white;
-              }
-              img {
-                max-width: 100%;
-                max-height: 100vh;
-                page-break-inside: avoid;
-              }
-            }
-          </style>
-        </head>
-        <body>
-          <img src="${imageDataUrl}" alt="Teach Bound Whiteboard" />
-          <script>
-            window.onload = function() {
-              setTimeout(() => {
-                window.print();
-                setTimeout(() => {
-                  window.close();
-                }, 1000);
-              }, 500);
-            };
-          </script>
-        </body>
-        </html>
-      `;
-
-      // Write content to new window and trigger print
-      printWindow.document.write(htmlContent);
-      printWindow.document.close();
-    },
-
-    getCanvasGlobalRect: () => canvasRef.current?.getBoundingClientRect(),
-
-    deleteSelectedElements: () => {
-      if (selectedElements.length > 0) {
-        updateElementsAndHistory(prevElements =>
-          prevElements.filter(el => !selectedElements.includes(el.id))
-        );
-        setSelectedElements([]);
-      }
-    }
-  }));
-
-  const getMousePosition = (event) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
-
-    const rect = canvas.getBoundingClientRect();
-    const clientX = event.clientX || (event.touches && event.touches[0].clientX);
-    const clientY = event.clientY || (event.touches && event.touches[0].clientY);
-
-    const x = clientX - rect.left;
-    const y = clientY - rect.top;
-    const newMousePos = { x: Math.round(x), y: Math.round(y) };
-    if (
-      newMousePos.x !== mousePositionRef.current.x ||
-      newMousePos.y !== mousePositionRef.current.y
-    ) {
-      mousePositionRef.current = newMousePos;
-      // Only push to React state (which triggers redraw) when something
-      // visible on the canvas actually depends on the mouse position —
-      // i.e. while previewing a live shape. Otherwise we read from the
-      // ref inside redrawAll and skip the redraw entirely.
-      if (shapeStartPoint && currentShape) {
-        scheduleVisualUpdate({ mousePosition: newMousePos });
-      }
-    }
-
-    // Emit cursor move (throttle to 50ms)
-    const now = Date.now();
-    if (onCursorMove && now - lastCursorEmitRef.current > 50) {
-      onCursorMove(newMousePos.x, newMousePos.y, strokeColor); // Sharing stroke color as ID color or just assign random
-      lastCursorEmitRef.current = now;
-    }
-
-    return newMousePos;
+  const setBoardTransform = (context) => {
+    const { dpr } = sizeRef.current;
+    const view = viewRef.current;
+    context.setTransform(dpr * view.scale, 0, 0, dpr * view.scale, dpr * view.x, dpr * view.y);
   };
 
-  // Get element position (either current or dragged position)
-  const getElementDisplayPosition = (element) => {
-    if (draggedElementsPositions[element.id]) {
-      return draggedElementsPositions[element.id];
-    }
-    return element;
+  const clearLayer = (context) => {
+    context.setTransform(1, 0, 0, 1, 0, 0);
+    context.clearRect(0, 0, context.canvas.width, context.canvas.height);
   };
 
-  const getStrokeDragOffset = (element, displayElement) => {
-    if (displayElement.deltaX !== undefined || displayElement.deltaY !== undefined) {
-      return {
-        offsetX: displayElement.deltaX || 0,
-        offsetY: displayElement.deltaY || 0
-      };
-    }
-
-    if (
-      displayElement.x !== undefined &&
-      displayElement.y !== undefined &&
-      element.x !== undefined &&
-      element.y !== undefined
-    ) {
-      return {
-        offsetX: displayElement.x - element.x,
-        offsetY: displayElement.y - element.y
-      };
-    }
-
-    return { offsetX: 0, offsetY: 0 };
-  };
-
-  const getTextBounds = (element, displayElement, context) => {
-    const originalFont = context.font;
-    context.font = `${element.fontSize}px "Open Sans", Arial, sans-serif`;
-    const lines = (element.text || '').split('\n');
-    const lineHeight = element.fontSize * 1.2;
-    const textWidth = Math.max(
-      6,
-      lines.reduce((maxWidth, line) => Math.max(maxWidth, context.measureText(line).width), 0)
-    );
-    context.font = originalFont;
-
+  /** The part of the board currently on screen, in board coordinates. */
+  const getVisibleBounds = () => {
+    const { width, height } = sizeRef.current;
+    const view = viewRef.current;
     return {
-      left: displayElement.x,
-      right: displayElement.x + textWidth,
-      top: displayElement.y,
-      bottom: displayElement.y + lineHeight * Math.max(1, lines.length)
+      left: -view.x / view.scale,
+      top: -view.y / view.scale,
+      right: (width - view.x) / view.scale,
+      bottom: (height - view.y) / view.scale
     };
   };
 
-  const pointToSegmentDistance = (px, py, x1, y1, x2, y2) => {
-    const lenSq = Math.pow(x2 - x1, 2) + Math.pow(y2 - y1, 2);
-    if (lenSq === 0) {
-      return Math.sqrt(Math.pow(px - x1, 2) + Math.pow(py - y1, 2));
-    }
+  const flushRef = useRef(null);
 
-    let t = ((px - x1) * (x2 - x1) + (py - y1) * (y2 - y1)) / lenSq;
-    t = Math.max(0, Math.min(1, t));
-    const projX = x1 + t * (x2 - x1);
-    const projY = y1 + t * (y2 - y1);
-    return Math.sqrt(Math.pow(px - projX, 2) + Math.pow(py - projY, 2));
+  /** Mark layers as needing a repaint; they are painted together next frame. */
+  const invalidate = useCallback((...layers) => {
+    dirtyRef.current = layers.reduce((dirty, layer) => ({ ...dirty, [layer]: true }), dirtyRef.current);
+    if (frameRef.current === null) {
+      frameRef.current = requestAnimationFrame(() => flushRef.current?.());
+    }
+  }, []);
+
+  const repaintInk = useCallback(() => invalidate('ink'), [invalidate]);
+
+  const paintPaper = () => {
+    const context = contextsRef.current.paper;
+    const { width, height } = sizeRef.current;
+    if (!context || width === 0 || height === 0) return;
+
+    const view = viewRef.current;
+    clearLayer(context);
+    setScreenTransform(context);
+    context.fillStyle = BOARD_BACKGROUND_COLOR;
+    context.fillRect(0, 0, width, height);
+    drawBoardBackground(context, latestRef.current.boardBackground, {
+      width, height, scale: view.scale, offsetX: view.x, offsetY: view.y
+    });
   };
 
-  const getStrokeBounds = (element, displayElement) => {
-    if (!element.path || element.path.length === 0) return null;
+  const paintInk = () => {
+    const context = contextsRef.current.ink;
+    if (!context || sizeRef.current.width === 0) return;
 
-    const { offsetX, offsetY } = getStrokeDragOffset(element, displayElement);
-    let left = Infinity;
-    let right = -Infinity;
-    let top = Infinity;
-    let bottom = -Infinity;
-
-    element.path.forEach((point) => {
-      const adjustedX = point.x + offsetX;
-      const adjustedY = point.y + offsetY;
-      if (adjustedX < left) left = adjustedX;
-      if (adjustedX > right) right = adjustedX;
-      if (adjustedY < top) top = adjustedY;
-      if (adjustedY > bottom) bottom = adjustedY;
+    const latest = latestRef.current;
+    clearLayer(context);
+    setBoardTransform(context);
+    drawElements(context, latest.elements, {
+      visibleBounds: getVisibleBounds(),
+      preview: previewRef.current,
+      editingId: latest.editingElementId,
+      onImageLoad: repaintInk
     });
 
-    return { left, right, top, bottom };
+    // An eraser stroke in progress is applied straight to this layer, so what
+    // you see while erasing is exactly what you get when you lift the pointer.
+    const interaction = interactionRef.current;
+    if (interaction?.type === 'stroke' && interaction.draft.isEraser) {
+      drawElement(context, { ...interaction.draft, path: interaction.points });
+    }
   };
 
-  const isPointNearStroke = (x, y, element, displayElement) => {
-    if (!element.path || element.path.length === 0) return false;
+  /** Selected elements paired with any in-flight drag, for the outline. */
+  const getSelectionItems = () => {
+    const selected = selectionRef.current;
+    if (selected.length === 0) return [];
+    const selectedSet = new Set(selected);
+    const preview = previewRef.current;
+    return latestRef.current.elements
+      .filter((element) => selectedSet.has(element.id))
+      .map((element) => {
+        const edit = preview?.get(element.id);
+        if (edit?.element) return { element: edit.element };
+        return edit ? { element, shift: edit } : { element };
+      });
+  };
 
-    const { offsetX, offsetY } = getStrokeDragOffset(element, displayElement);
-    const threshold = Math.max((element.lineWidth || 1) / 2 + 4, 8);
+  const paintLive = () => {
+    const context = contextsRef.current.live;
+    if (!context || sizeRef.current.width === 0) return;
 
-    if (element.path.length === 1) {
-      const point = element.path[0];
-      return Math.sqrt(
-        Math.pow(x - (point.x + offsetX), 2) + Math.pow(y - (point.y + offsetY), 2)
-      ) <= threshold;
+    const view = viewRef.current;
+    const interaction = interactionRef.current;
+    const isStroke = interaction?.type === 'stroke' && !interaction.draft.isEraser;
+
+    // A stylus stroke is painted piece by piece as samples arrive and owns the
+    // layer until it ends; repainting it whole every frame at 240Hz would cost
+    // more than the drawing itself.
+    if (isStroke && interaction.isIncremental && !interaction.needsFullRepaint) return;
+
+    clearLayer(context);
+
+    if (isStroke) {
+      setBoardTransform(context);
+      if (interaction.isIncremental) {
+        context.save();
+        applyStrokeStyle(context, interaction.draft);
+        interaction.nextPiece = paintPressurePieces(
+          context, interaction.points, interaction.draft.lineWidth, 1, false
+        );
+        context.restore();
+        interaction.needsFullRepaint = false;
+        return;
+      }
+      drawElement(context, { ...interaction.draft, path: interaction.points });
+    } else if (interaction?.type === 'shape' && interaction.element) {
+      setBoardTransform(context);
+      drawElement(context, interaction.element);
     }
 
-    for (let index = 1; index < element.path.length; index += 1) {
-      const start = element.path[index - 1];
-      const end = element.path[index];
-      const distance = pointToSegmentDistance(
-        x,
-        y,
-        start.x + offsetX,
-        start.y + offsetY,
-        end.x + offsetX,
-        end.y + offsetY
-      );
-      if (distance <= threshold) {
-        return true;
+    setScreenTransform(context);
+    drawSelectionChrome(context, getSelectionItems(), view);
+    if (interaction?.type === 'marquee') {
+      drawMarquee(context, interaction.start, interaction.current, view);
+    }
+    drawRemoteCursors(context, latestRef.current.remoteCursors, view);
+
+    const now = performance.now();
+    const trail = laserTrailRef.current.filter((sample) => now - sample.t < LASER_TRAIL_MS);
+    laserTrailRef.current = trail;
+    if (trail.length > 0) {
+      drawLaserTrail(context, trail, now, LASER_TRAIL_MS, view);
+      // Keep animating until the trail has faded out completely.
+      invalidate('live');
+    }
+  };
+
+  flushRef.current = () => {
+    frameRef.current = null;
+    const dirty = dirtyRef.current;
+    dirtyRef.current = { paper: false, ink: false, live: false };
+    if (dirty.paper) paintPaper();
+    if (dirty.ink) paintInk();
+    if (dirty.live) paintLive();
+  };
+
+  /* ---------------------------------- view --------------------------------- */
+
+  const setView = useCallback((next) => {
+    const scale = clamp(next.scale, MIN_ZOOM, MAX_ZOOM);
+    viewRef.current = { scale, x: next.x, y: next.y };
+
+    const interaction = interactionRef.current;
+    if (interaction?.type === 'stroke' && interaction.isIncremental) {
+      interaction.needsFullRepaint = true;
+    }
+
+    invalidate('paper', 'ink', 'live');
+    const percent = Math.round(scale * 100);
+    setZoomPercent((previous) => (previous === percent ? previous : percent));
+    latestRef.current.onViewChange?.();
+  }, [invalidate]);
+
+  /** Zoom while keeping the board point under `canvasPoint` where it is. */
+  const zoomAt = useCallback((canvasPoint, nextScale) => {
+    const view = viewRef.current;
+    const scale = clamp(nextScale, MIN_ZOOM, MAX_ZOOM);
+    const boardX = (canvasPoint.x - view.x) / view.scale;
+    const boardY = (canvasPoint.y - view.y) / view.scale;
+    setView({ scale, x: canvasPoint.x - boardX * scale, y: canvasPoint.y - boardY * scale });
+  }, [setView]);
+
+  const zoomByStep = useCallback((factor) => {
+    const { width, height } = sizeRef.current;
+    zoomAt({ x: width / 2, y: height / 2 }, viewRef.current.scale * factor);
+  }, [zoomAt]);
+
+  const zoomIn = useCallback(() => zoomByStep(ZOOM_BUTTON_STEP), [zoomByStep]);
+  const zoomOut = useCallback(() => zoomByStep(1 / ZOOM_BUTTON_STEP), [zoomByStep]);
+  const resetView = useCallback(() => setView(DEFAULT_VIEW), [setView]);
+
+  const fitToContent = useCallback(() => {
+    const bounds = getContentBounds(latestRef.current.elements);
+    const { width, height } = sizeRef.current;
+    if (!bounds || width === 0 || height === 0) {
+      setView(DEFAULT_VIEW);
+      return;
+    }
+
+    const contentWidth = Math.max(1, bounds.right - bounds.left);
+    const contentHeight = Math.max(1, bounds.bottom - bounds.top);
+    const scale = clamp(
+      Math.min((width - FIT_PADDING * 2) / contentWidth, (height - FIT_PADDING * 2) / contentHeight),
+      MIN_ZOOM,
+      MAX_FIT_ZOOM
+    );
+    setView({
+      scale,
+      x: (width - contentWidth * scale) / 2 - bounds.left * scale,
+      y: (height - contentHeight * scale) / 2 - bounds.top * scale
+    });
+  }, [setView]);
+
+  /* ------------------------------ coordinates ------------------------------ */
+
+  const getRect = () => {
+    if (!rectRef.current && liveCanvasRef.current) {
+      rectRef.current = liveCanvasRef.current.getBoundingClientRect();
+    }
+    return rectRef.current || { left: 0, top: 0 };
+  };
+
+  const toCanvasPoint = (clientX, clientY) => {
+    const rect = getRect();
+    return { x: clientX - rect.left, y: clientY - rect.top };
+  };
+
+  const toBoardPoint = (clientX, clientY) => {
+    const point = toCanvasPoint(clientX, clientY);
+    const view = viewRef.current;
+    return { x: (point.x - view.x) / view.scale, y: (point.y - view.y) / view.scale };
+  };
+
+  /** Convert a screen distance into board units at the current zoom. */
+  const toBoardDistance = (pixels) => pixels / viewRef.current.scale;
+
+  /* --------------------------------- cursor -------------------------------- */
+
+  const applyCursor = useCallback(() => {
+    const canvas = liveCanvasRef.current;
+    if (!canvas) return;
+
+    const latest = latestRef.current;
+    const interaction = interactionRef.current;
+    const tool = latest.selectedTool;
+    let cursor = 'default';
+
+    if (interaction?.type === 'pan') cursor = 'grabbing';
+    else if (isSpaceHeldRef.current || tool === 'pan') cursor = 'grab';
+    else if (interaction?.type === 'move' && interaction.hasMoved) cursor = 'grabbing';
+    else if (interaction?.type === 'rotate') cursor = 'grabbing';
+    else if (interaction?.type === 'resize') cursor = RESIZE_CURSORS[interaction.handle];
+    else if (tool === 'select') cursor = hoverCursorRef.current || 'default';
+    else if (tool === 'eraser') {
+      cursor = eraserCursor(latest.lineWidth * STROKE_WIDTH_FACTOR.eraser * viewRef.current.scale);
+    } else if (tool === 'laser') cursor = LASER_CURSOR;
+    else if (tool === 'sticky') cursor = 'cell';
+    else if (tool === 'line') cursor = PRECISE_LINE_CURSOR;
+    else if (tool === 'text') cursor = 'text';
+    else cursor = 'crosshair';
+
+    if (canvas.style.cursor !== cursor) canvas.style.cursor = cursor;
+  }, []);
+
+  /* -------------------------------- selection ------------------------------ */
+
+  const setSelection = useCallback((ids) => {
+    const current = selectionRef.current;
+    const isSame = ids.length === current.length && ids.every((id, index) => id === current[index]);
+    if (isSame) return;
+    selectionRef.current = ids;
+    latestRef.current.onSelectionChange?.(ids);
+    invalidate('live');
+  }, [invalidate]);
+
+  const cancelInteraction = useCallback(() => {
+    interactionRef.current = null;
+    previewRef.current = null;
+    // Ink is repainted too: an abandoned eraser stroke has already cut into it,
+    // and an abandoned drag has left elements painted out of place.
+    invalidate('ink', 'live');
+    setIsGestureActive(false);
+    applyCursor();
+  }, [invalidate, applyCursor]);
+
+  /* ------------------------------- interactions ---------------------------- */
+
+  const makePoint = (boardPoint, sample, withPressure) => {
+    const point = { x: roundCoordinate(boardPoint.x), y: roundCoordinate(boardPoint.y) };
+    if (!withPressure) return point;
+    // Some styluses report 0 for the first sample after hovering.
+    return { ...point, p: sample.pressure > 0 ? roundCoordinate(sample.pressure) : 0.5 };
+  };
+
+  /** Erase straight onto the ink layer, from point `fromIndex` to the end. */
+  const paintEraserSegment = (interaction, fromIndex) => {
+    const context = contextsRef.current.ink;
+    if (!context) return;
+    const { points, draft } = interaction;
+
+    context.save();
+    setBoardTransform(context);
+    applyStrokeStyle(context, draft);
+    context.beginPath();
+    if (points.length === 1) {
+      context.arc(points[0].x, points[0].y, draft.lineWidth / 2, 0, Math.PI * 2);
+      context.fill();
+    } else {
+      context.moveTo(points[fromIndex].x, points[fromIndex].y);
+      for (let index = fromIndex + 1; index < points.length; index += 1) {
+        context.lineTo(points[index].x, points[index].y);
+      }
+      context.stroke();
+    }
+    context.restore();
+  };
+
+  const paintIncrementalStroke = (interaction) => {
+    const context = contextsRef.current.live;
+    if (!context) return;
+    context.save();
+    setBoardTransform(context);
+    applyStrokeStyle(context, interaction.draft);
+    interaction.nextPiece = paintPressurePieces(
+      context, interaction.points, interaction.draft.lineWidth, interaction.nextPiece, false
+    );
+    context.restore();
+  };
+
+  const beginStroke = (event, boardPoint, tool) => {
+    const latest = latestRef.current;
+    const isStylus = event.pointerType === 'pen';
+    const draft = {
+      type: 'stroke',
+      id: createElementId(),
+      color: tool === 'eraser' ? 'rgba(0,0,0,0)' : latest.strokeColor,
+      lineWidth: latest.lineWidth * STROKE_WIDTH_FACTOR[tool],
+      isEraser: tool === 'eraser',
+      isHighlighter: tool === 'highlighter',
+      hasPressure: isStylus && tool === 'pen'
+    };
+
+    // `points` is this gesture's private buffer and grows in place: copying it
+    // on every sample would make a long stroke quadratic. It is handed over to
+    // the committed element exactly once, on pointer-up, and never touched again.
+    const interaction = {
+      type: 'stroke',
+      draft,
+      points: [makePoint(boardPoint, event, draft.hasPressure)],
+      isIncremental: draft.hasPressure,
+      nextPiece: 1,
+      needsFullRepaint: false
+    };
+    interactionRef.current = interaction;
+    setSelection([]);
+
+    if (draft.isEraser) {
+      paintEraserSegment(interaction, 0);
+      invalidate('live');
+    } else if (interaction.isIncremental) {
+      const context = contextsRef.current.live;
+      if (context) clearLayer(context);
+    } else {
+      invalidate('live');
+    }
+  };
+
+  const extendStroke = (event) => {
+    const interaction = interactionRef.current;
+    const { points, draft } = interaction;
+    const before = points.length;
+    const minDistance = toBoardDistance(MIN_POINT_DISTANCE);
+
+    // A stylus samples far faster than the browser fires pointermove. Coalesced
+    // events recover the points in between — the difference between a smooth
+    // curve and a visibly faceted one on a tablet.
+    const coalesced = event.nativeEvent?.getCoalescedEvents?.() ?? [];
+    const samples = coalesced.length > 0 ? coalesced : [event];
+
+    samples.forEach((sample) => {
+      const boardPoint = toBoardPoint(sample.clientX, sample.clientY);
+      const previous = points[points.length - 1];
+      if (Math.hypot(boardPoint.x - previous.x, boardPoint.y - previous.y) < minDistance) return;
+      points.push(makePoint(boardPoint, sample, draft.hasPressure));
+    });
+
+    if (points.length === before) return;
+
+    if (draft.isEraser) paintEraserSegment(interaction, before - 1);
+    else if (interaction.isIncremental && !interaction.needsFullRepaint) paintIncrementalStroke(interaction);
+    else invalidate('live');
+  };
+
+  const beginMove = (ids, boardPoint) => {
+    const idSet = new Set(ids);
+    const bounds = unionBounds(
+      latestRef.current.elements.filter((element) => idSet.has(element.id)).map(getElementBounds)
+    );
+    interactionRef.current = {
+      type: 'move',
+      ids,
+      idSet,
+      start: boardPoint,
+      // Snapping moves the selection's top-left corner onto the grid, so a
+      // multi-element selection keeps its internal layout.
+      anchor: bounds ? { x: bounds.left, y: bounds.top } : boardPoint,
+      dx: 0,
+      dy: 0,
+      hasMoved: false
+    };
+  };
+
+  const isDoubleClick = (element) => {
+    const last = lastClickRef.current;
+    return Boolean(last) && last.id === element.id && performance.now() - last.time < DOUBLE_CLICK_MS;
+  };
+
+  const beginSelect = (event, boardPoint) => {
+    const latest = latestRef.current;
+    const selection = selectionRef.current;
+    const handleRadius = toBoardDistance(event.pointerType === 'mouse' ? MOUSE_HANDLE_RADIUS : TOUCH_HANDLE_RADIUS);
+
+    if (selection.length === 1) {
+      const element = latest.elements.find((candidate) => candidate.id === selection[0]);
+      const handle = element
+        ? hitTestHandle(element, boardPoint, handleRadius, toBoardDistance(ROTATE_HANDLE_OFFSET))
+        : null;
+
+      if (handle === 'rotate') {
+        interactionRef.current = {
+          type: 'rotate',
+          element,
+          startAngle: angleFromCenter(element, boardPoint),
+          startRotation: element.rotation || 0
+        };
+        return;
+      }
+      if (handle === 'start' || handle === 'end') {
+        interactionRef.current = { type: 'endpoint', element, handle };
+        return;
+      }
+      if (handle) {
+        interactionRef.current = { type: 'resize', element, handle };
+        return;
       }
     }
 
-    return false;
+    const hit = findElementAt(latest.elements, boardPoint, toBoardDistance(HIT_TOLERANCE));
+    if (hit) {
+      const isEditable = hit.type === 'sticky' || hit.type === 'text';
+      if (isEditable && isDoubleClick(hit)) {
+        lastClickRef.current = null;
+        latest.onEditElement?.(hit, { isNew: false });
+        return;
+      }
+      lastClickRef.current = { id: hit.id, time: performance.now() };
+
+      // Clicking any member of a group picks up the whole group.
+      const unit = expandToGroups(latest.elements, [hit.id]);
+      let ids = selection;
+      if (event.shiftKey) {
+        const unitSet = new Set(unit);
+        ids = selection.includes(hit.id)
+          ? selection.filter((id) => !unitSet.has(id))
+          : [...selection, ...unit.filter((id) => !selection.includes(id))];
+        setSelection(ids);
+        if (!ids.includes(hit.id)) return;
+      } else if (!selection.includes(hit.id)) {
+        ids = unit;
+        setSelection(ids);
+      }
+      beginMove(ids, boardPoint);
+      return;
+    }
+
+    lastClickRef.current = null;
+
+    // Dragging from the empty middle of a selected frame still moves it.
+    if (selection.length > 0 && !event.shiftKey) {
+      const selectedSet = new Set(selection);
+      const bounds = unionBounds(
+        latest.elements.filter((element) => selectedSet.has(element.id)).map(getElementBounds)
+      );
+      if (bounds && pointInBounds(bounds, boardPoint)) {
+        beginMove(selection, boardPoint);
+        return;
+      }
+    }
+
+    if (!event.shiftKey) setSelection([]);
+    interactionRef.current = {
+      type: 'marquee',
+      start: boardPoint,
+      current: boardPoint,
+      isAdditive: event.shiftKey
+    };
   };
 
-  const drawShape = (context, type, startX, startY, endX, endY, options = {}) => {
-    context.strokeStyle = options.strokeColor || strokeColor;
-    context.fillStyle = options.fillColor || fillColor;
-    context.lineWidth = options.lineWidth || lineWidth;
+  const beginSticky = (boardPoint) => {
+    const latest = latestRef.current;
+    const hit = findElementAt(latest.elements, boardPoint, toBoardDistance(HIT_TOLERANCE));
+    if (hit?.type === 'sticky') {
+      latest.onEditElement?.(hit, { isNew: false });
+      return;
+    }
+    const sticky = { ...buildStickyElement(boardPoint, latest.stickyNoteColor), id: createElementId() };
+    latest.onAddElement(sticky);
+    latest.onEditElement?.(sticky, { isNew: true });
+  };
 
-    const originalGCO = context.globalCompositeOperation;
-    context.globalCompositeOperation = 'source-over';
+  const beginText = (boardPoint) => {
+    const latest = latestRef.current;
+    const hit = findElementAt(latest.elements, boardPoint, toBoardDistance(HIT_TOLERANCE));
+    if (hit?.type === 'text') latest.onEditElement?.(hit, { isNew: false });
+    else latest.onStartText?.(boardPoint);
+  };
 
-    context.beginPath();
+  const addLaserPoint = (boardPoint) => {
+    laserTrailRef.current = [...laserTrailRef.current, { ...boardPoint, t: performance.now() }];
+    invalidate('live');
+  };
 
-    switch (type) {
-      case 'rectangle':
-        const rectWidth = endX - startX;
-        const rectHeight = endY - startY;
-        context.rect(startX, startY, rectWidth, rectHeight);
-        if (options.fillColor && options.fillColor !== 'transparent') {
-          context.fill();
-        }
-        context.stroke();
+  const beginToolInteraction = (event, boardPoint) => {
+    const latest = latestRef.current;
+    const isPenEraser = event.pointerType === 'pen' && (event.buttons & PEN_ERASER_BUTTON) !== 0;
+    const tool = isPenEraser ? 'eraser' : latest.selectedTool;
+
+    if (DRAW_TOOLS.includes(tool)) beginStroke(event, boardPoint, tool);
+    else if (tool === 'select') beginSelect(event, boardPoint);
+    else if (SHAPE_TYPES.includes(tool)) {
+      setSelection([]);
+      interactionRef.current = { type: 'shape', shape: tool, start: boardPoint, element: null };
+    } else if (tool === 'text') beginText(boardPoint);
+    else if (tool === 'sticky') beginSticky(boardPoint);
+    else if (tool === 'laser') addLaserPoint(boardPoint);
+  };
+
+  const beginPan = (event) => {
+    interactionRef.current = {
+      type: 'pan',
+      startClient: { x: event.clientX, y: event.clientY },
+      startView: viewRef.current
+    };
+  };
+
+  const getPinchGeometry = () => {
+    const [first, second] = Array.from(touchPointsRef.current.values());
+    return {
+      distance: Math.hypot(second.x - first.x, second.y - first.y) || 1,
+      center: toCanvasPoint((first.x + second.x) / 2, (first.y + second.y) / 2)
+    };
+  };
+
+  /** Two fingers down: take over from whatever the first finger had started. */
+  const tryBeginPinch = () => {
+    const active = activePointerRef.current;
+    if (active?.type === 'pen') return false;
+
+    const interaction = interactionRef.current;
+    const isYieldingInteraction = !interaction || interaction.type === 'pan' || interaction.type === 'released';
+    const isYoung = Boolean(active) && performance.now() - active.downAt < PINCH_TAKEOVER_MS;
+    // A stroke that has been going for a while keeps going: the second contact
+    // is far more likely a resting hand than a deliberate pinch.
+    if (!isYieldingInteraction && !isYoung) return false;
+
+    cancelInteraction();
+    const { distance, center } = getPinchGeometry();
+    const view = viewRef.current;
+    interactionRef.current = {
+      type: 'pinch',
+      startDistance: distance,
+      startScale: view.scale,
+      // The board point under the fingers stays under them for the whole pinch.
+      boardAnchor: { x: (center.x - view.x) / view.scale, y: (center.y - view.y) / view.scale }
+    };
+    activePointerRef.current = { id: null, type: 'touch', downAt: performance.now() };
+    return true;
+  };
+
+  const updatePinch = (interaction) => {
+    if (touchPointsRef.current.size < 2) return;
+    const { distance, center } = getPinchGeometry();
+    const scale = clamp(interaction.startScale * (distance / interaction.startDistance), MIN_ZOOM, MAX_ZOOM);
+    setView({
+      scale,
+      x: center.x - interaction.boardAnchor.x * scale,
+      y: center.y - interaction.boardAnchor.y * scale
+    });
+  };
+
+  /**
+   * Decide whether a new pointer should take control of the board. A stylus
+   * always wins over a finger already down (the classic palm-rest case);
+   * otherwise the first pointer down keeps control until it lifts.
+   */
+  const shouldAcceptPointer = (event) => {
+    const active = activePointerRef.current;
+    if (!active) return true;
+    if (active.id === event.pointerId) return true;
+    return event.pointerType === 'pen' && active.type !== 'pen';
+  };
+
+  const handlePointerDown = (event) => {
+    // Right-click is not a drawing gesture.
+    if (event.pointerType === 'mouse' && event.button === 2) return;
+
+    // Re-measure at the start of every gesture: the board can move without a
+    // resize or scroll event (the toolbar wrapping onto a second row).
+    rectRef.current = null;
+
+    // Capture every pointer so its move/up still arrives after it slides off
+    // the canvas — including a rejected palm, whose lift must be seen to keep
+    // the touch count right.
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Capture is best-effort; drawing still works without it.
+    }
+
+    if (event.pointerType === 'touch') {
+      touchPointsRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (touchPointsRef.current.size === 2 && tryBeginPinch()) {
+        event.preventDefault();
+        applyCursor();
+        return;
+      }
+    }
+
+    if (!shouldAcceptPointer(event)) return;
+    event.preventDefault();
+
+    // A stylus arriving while a finger was driving takes the board over.
+    if (activePointerRef.current && activePointerRef.current.id !== event.pointerId) cancelInteraction();
+    activePointerRef.current = { id: event.pointerId, type: event.pointerType, downAt: performance.now() };
+
+    const latest = latestRef.current;
+    const boardPoint = toBoardPoint(event.clientX, event.clientY);
+    const isPanGesture =
+      latest.selectedTool === 'pan' || isSpaceHeldRef.current || (event.pointerType === 'mouse' && event.button === 1);
+
+    if (isPanGesture) {
+      beginPan(event);
+    } else if (latest.editingElementId) {
+      // Clicking the board while typing finishes the text first. With the text
+      // tool that click also starts the next piece of text.
+      const willContinue = latest.onPointerDownWhileEditing?.(boardPoint);
+      if (willContinue) beginToolInteraction(event, boardPoint);
+    } else {
+      beginToolInteraction(event, boardPoint);
+    }
+
+    if (latest.elements.length === 0) setIsGestureActive(true);
+    applyCursor();
+  };
+
+  const emitCursor = (boardPoint) => {
+    const latest = latestRef.current;
+    if (!latest.onCursorMove) return;
+    const now = Date.now();
+    if (now - lastCursorEmitRef.current < CURSOR_EMIT_INTERVAL_MS) return;
+    lastCursorEmitRef.current = now;
+    latest.onCursorMove(Math.round(boardPoint.x), Math.round(boardPoint.y), latest.strokeColor);
+  };
+
+  /** Show what a click would do before it happens (mouse only). */
+  const updateHoverCursor = (boardPoint) => {
+    const latest = latestRef.current;
+    if (latest.selectedTool !== 'select') return;
+
+    const selection = selectionRef.current;
+    let cursor = null;
+    if (selection.length === 1) {
+      const element = latest.elements.find((candidate) => candidate.id === selection[0]);
+      const handle = element
+        ? hitTestHandle(element, boardPoint, toBoardDistance(MOUSE_HANDLE_RADIUS), toBoardDistance(ROTATE_HANDLE_OFFSET))
+        : null;
+      if (handle === 'rotate') cursor = 'grab';
+      else if (handle === 'start' || handle === 'end') cursor = 'crosshair';
+      else if (handle) cursor = RESIZE_CURSORS[handle];
+    }
+    if (!cursor && findElementAt(latest.elements, boardPoint, toBoardDistance(HIT_TOLERANCE))) cursor = 'move';
+
+    if (cursor !== hoverCursorRef.current) {
+      hoverCursorRef.current = cursor;
+      applyCursor();
+    }
+  };
+
+  const updateMove = (interaction, boardPoint, event) => {
+    let dx = boardPoint.x - interaction.start.x;
+    let dy = boardPoint.y - interaction.start.y;
+
+    // Ignore the jitter of an ordinary click so selecting something never
+    // nudges it by a pixel.
+    if (!interaction.hasMoved && Math.hypot(dx, dy) < toBoardDistance(DRAG_THRESHOLD)) return;
+
+    const spacing = event.altKey ? 0 : getSnapSpacing(latestRef.current.boardBackground);
+    if (spacing > 0) {
+      dx = snapToGrid(interaction.anchor.x + dx, spacing) - interaction.anchor.x;
+      dy = snapToGrid(interaction.anchor.y + dy, spacing) - interaction.anchor.y;
+    }
+
+    interaction.dx = dx;
+    interaction.dy = dy;
+    if (!interaction.hasMoved) {
+      interaction.hasMoved = true;
+      applyCursor();
+    }
+    previewRef.current = new Map(interaction.ids.map((id) => [id, { dx, dy }]));
+    invalidate('ink', 'live');
+  };
+
+  const previewReplacement = (element) => {
+    previewRef.current = new Map([[element.id, { element }]]);
+    invalidate('ink', 'live');
+  };
+
+  const handlePointerMove = (event) => {
+    if (event.pointerType === 'touch' && touchPointsRef.current.has(event.pointerId)) {
+      touchPointsRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    }
+
+    const interaction = interactionRef.current;
+    if (interaction?.type === 'pinch') {
+      updatePinch(interaction);
+      return;
+    }
+
+    // Ignore stray pointers (resting palm, second finger) while one is driving.
+    const active = activePointerRef.current;
+    if (active && active.id !== event.pointerId) return;
+
+    const boardPoint = toBoardPoint(event.clientX, event.clientY);
+    emitCursor(boardPoint);
+
+    if (!interaction) {
+      // The laser follows the pointer whether or not a button is held.
+      if (latestRef.current.selectedTool === 'laser') addLaserPoint(boardPoint);
+      else if (event.pointerType === 'mouse') updateHoverCursor(boardPoint);
+      return;
+    }
+
+    switch (interaction.type) {
+      case 'pan':
+        setView({
+          scale: interaction.startView.scale,
+          x: interaction.startView.x + event.clientX - interaction.startClient.x,
+          y: interaction.startView.y + event.clientY - interaction.startClient.y
+        });
         break;
-
-      case 'circle':
-        // Use radius if provided in options, otherwise calculate from points
-        const radius = options.radius !== undefined
-          ? options.radius
-          : Math.sqrt(Math.pow(endX - startX, 2) + Math.pow(endY - startY, 2));
-        context.arc(startX, startY, radius, 0, 2 * Math.PI);
-        if (options.fillColor && options.fillColor !== 'transparent') {
-          context.fill();
-        }
-        context.stroke();
+      case 'stroke':
+        extendStroke(event);
         break;
-
-      case 'triangle':
-        // Draw an equilateral triangle with base horizontal
-        const width = Math.abs(endX - startX);
-        const height = Math.abs(endY - startY);
-        const triangleHeight = Math.max(height, width * 0.866); // Maintain proportion
-
-        // Calculate triangle points
-        const centerX = (startX + endX) / 2;
-        const baseY = Math.max(startY, endY);
-        const apexY = baseY - triangleHeight;
-
-        context.moveTo(startX, baseY); // Bottom left
-        context.lineTo(endX, baseY);   // Bottom right
-        context.lineTo(centerX, apexY); // Top center
-        context.closePath();
-
-        if (options.fillColor && options.fillColor !== 'transparent') {
-          context.fill();
-        }
-        context.stroke();
-        break;
-
-      case 'line':
-        context.moveTo(startX, startY);
-        context.lineTo(endX, endY);
-        context.stroke();
-        break;
-
-      case 'arrow':
-        // Draw the main line
-        context.moveTo(startX, startY);
-        context.lineTo(endX, endY);
-        context.stroke();
-
-        // Draw arrowhead
-        const angle = Math.atan2(endY - startY, endX - startX);
-        const arrowLength = Math.min(25, Math.max(15, (options.lineWidth || lineWidth) * 3));
-        const arrowAngle = Math.PI / 6; // 30 degrees
-
-        context.beginPath();
-        context.moveTo(endX, endY);
-        context.lineTo(
-          endX - arrowLength * Math.cos(angle - arrowAngle),
-          endY - arrowLength * Math.sin(angle - arrowAngle)
+      case 'shape': {
+        const latest = latestRef.current;
+        interaction.element = buildShapeElement(
+          interaction.shape,
+          interaction.start,
+          boardPoint,
+          { strokeColor: latest.strokeColor, fillColor: latest.fillColor, lineWidth: latest.lineWidth },
+          event.shiftKey
         );
-        context.moveTo(endX, endY);
-        context.lineTo(
-          endX - arrowLength * Math.cos(angle + arrowAngle),
-          endY - arrowLength * Math.sin(angle + arrowAngle)
-        );
-        context.stroke();
+        invalidate('live');
         break;
-
+      }
+      case 'marquee':
+        interaction.current = boardPoint;
+        invalidate('live');
+        break;
+      case 'move':
+        updateMove(interaction, boardPoint, event);
+        break;
+      case 'resize':
+        previewReplacement(
+          resizeElement(interaction.element, interaction.handle, boardPoint, { keepAspect: event.shiftKey })
+        );
+        break;
+      case 'endpoint': {
+        const { element, handle } = interaction;
+        const fixedEnd = handle === 'start' ? { x: element.endX, y: element.endY } : { x: element.x, y: element.y };
+        const target = event.shiftKey ? snapToAngle(fixedEnd, boardPoint) : boardPoint;
+        previewReplacement(moveEndpoint(element, handle, target));
+        break;
+      }
+      case 'rotate': {
+        const raw = interaction.startRotation + angleFromCenter(interaction.element, boardPoint) - interaction.startAngle;
+        const snapped = event.shiftKey ? Math.round(raw / ROTATION_SNAP_DEGREES) * ROTATION_SNAP_DEGREES : raw;
+        previewReplacement({ ...interaction.element, rotation: ((snapped % 360) + 360) % 360 });
+        break;
+      }
       default:
         break;
     }
-
-    context.globalCompositeOperation = originalGCO;
   };
 
-  const drawText = (context, text, x, y, font, color, isExport = false) => {
-    if (!text) return;
-
-    context.fillStyle = color || '#000000';
-    context.font = font || `${fontSize}px "Open Sans", Arial, sans-serif`;
-
-    // Handle multi-line text
-    const lines = text.split('\n');
-    const lineHeight = parseInt(font || fontSize) * 1.2;
-
-    lines.forEach((line, index) => {
-      context.fillText(line, x, y + (index * lineHeight));
-    });
+  const isShapeLargeEnough = (element) => {
+    const minimum = toBoardDistance(MIN_SHAPE_SIZE);
+    if (element.type === 'circle') return element.radius >= minimum;
+    const bounds = getElementBounds(element);
+    return Math.hypot(bounds.right - bounds.left, bounds.bottom - bounds.top) >= minimum;
   };
 
-  const drawStickyNote = (context, element, isExport = false) => {
-    const displayElement = getElementDisplayPosition(element);
-    const { x, y } = displayElement;
-    const { text, backgroundColor, id } = element;
-    const noteColor = backgroundColor || stickyNoteColor;
+  const finishInteraction = (interaction) => {
+    const latest = latestRef.current;
 
-    // Draw sticky note background
-    context.fillStyle = noteColor;
-    context.strokeStyle = '#333333';
-    context.lineWidth = 1;
-
-    context.beginPath();
-    context.roundRect(x, y, STICKY_NOTE_WIDTH, STICKY_NOTE_HEIGHT, 4);
-    context.fill();
-    context.stroke();
-
-    // Draw text if not currently editing or if exporting
-    if ((editingElementId !== id || isExport) && text) {
-      context.fillStyle = '#000000';
-      context.font = '14px "Open Sans", Arial, sans-serif';
-
-      const textPadding = 10;
-      const maxWidth = STICKY_NOTE_WIDTH - 2 * textPadding;
-      let textY = y + textPadding + 14;
-
-      const lines = text.split('\n');
-
-      lines.forEach(currentLineText => {
-        let textToProcess = currentLineText;
-        while (textToProcess.length > 0 && textY < y + STICKY_NOTE_HEIGHT - textPadding) {
-          let segment = '';
-          for (let i = 0; i < textToProcess.length; i++) {
-            const testSegment = segment + textToProcess[i];
-            if (context.measureText(testSegment).width > maxWidth) break;
-            segment = testSegment;
-          }
-
-          if (segment) {
-            context.fillText(segment, x + textPadding, textY);
-            textY += 16;
-            textToProcess = textToProcess.substring(segment.length);
-          } else {
-            textY += 16;
-            break;
-          }
+    switch (interaction.type) {
+      case 'stroke':
+        latest.onAddElement({ ...interaction.draft, path: interaction.points });
+        break;
+      case 'shape':
+        if (interaction.element && isShapeLargeEnough(interaction.element)) {
+          latest.onAddElement({ ...interaction.element, id: createElementId() });
         }
-      });
-    }
-  };
-
-  // Draw image element with Canva-style controls
-  const drawImage = (context, element, isExport = false) => {
-    const displayElement = getElementDisplayPosition(element);
-    const { x, y, width, height, rotation = 0, imageData, id } = { ...element, ...displayElement };
-
-    // Get cached image or create new one
-    let img = imageCacheRef.current[id];
-    if (!img || img.src !== imageData) {
-      img = new window.Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        // Redraw directly without going through React state — the image
-        // is already in the ref, and a state-driven re-render would
-        // cascade into every consumer of Canvas props.
-        if (contextRef.current) {
-          redrawAll(contextRef.current);
-        }
-      };
-      img.onerror = () => {
-        console.error('Failed to load image in canvas:', id);
-        // Still cache it to prevent repeated load attempts
-        imageCacheRef.current[id] = null;
-      };
-      imageCacheRef.current[id] = img;
-      img.src = imageData;
-
-      // Draw placeholder while loading
-      context.save();
-      context.fillStyle = '#f0f0f0';
-      context.strokeStyle = '#ccc';
-      context.lineWidth = 2;
-      context.fillRect(x, y, width, height);
-      context.strokeRect(x, y, width, height);
-      context.fillStyle = '#999';
-      context.font = '14px "Open Sans", Arial, sans-serif';
-      context.textAlign = 'center';
-      context.textBaseline = 'middle';
-      context.fillText('Loading...', x + width / 2, y + height / 2);
-      context.restore();
-      return;
-    }
-
-    // If image failed to load, show error placeholder
-    if (img === null) {
-      context.save();
-      context.fillStyle = '#ffebee';
-      context.strokeStyle = '#f44336';
-      context.lineWidth = 2;
-      context.fillRect(x, y, width, height);
-      context.strokeRect(x, y, width, height);
-      context.fillStyle = '#f44336';
-      context.font = '12px "Open Sans", Arial, sans-serif';
-      context.textAlign = 'center';
-      context.textBaseline = 'middle';
-      context.fillText('Image failed to load', x + width / 2, y + height / 2);
-      context.restore();
-      return;
-    }
-
-    if (!img.complete) {
-      // Draw placeholder while loading
-      context.save();
-      context.fillStyle = '#f0f0f0';
-      context.strokeStyle = '#ccc';
-      context.lineWidth = 2;
-      context.fillRect(x, y, width, height);
-      context.strokeRect(x, y, width, height);
-      context.fillStyle = '#999';
-      context.font = '14px "Open Sans", Arial, sans-serif';
-      context.textAlign = 'center';
-      context.textBaseline = 'middle';
-      context.fillText('Loading...', x + width / 2, y + height / 2);
-      context.restore();
-      return;
-    }
-
-    context.save();
-
-    // Move to image center for rotation
-    const centerX = x + width / 2;
-    const centerY = y + height / 2;
-    context.translate(centerX, centerY);
-    context.rotate((rotation * Math.PI) / 180);
-    context.translate(-centerX, -centerY);
-
-    // Draw the image
-    context.drawImage(img, x, y, width, height);
-
-    context.restore();
-
-    // Draw selection handles if selected and not exporting
-    if (!isExport && selectedElements.includes(id)) {
-      context.save();
-
-      // Move to image center for rotation
-      context.translate(centerX, centerY);
-      context.rotate((rotation * Math.PI) / 180);
-      context.translate(-centerX, -centerY);
-
-      // Draw border
-      context.strokeStyle = '#0066ff';
-      context.lineWidth = 2;
-      context.setLineDash([]);
-      context.strokeRect(x, y, width, height);
-
-      // Draw corner handles
-      const handles = [
-        { name: 'nw', x: x, y: y },
-        { name: 'ne', x: x + width, y: y },
-        { name: 'se', x: x + width, y: y + height },
-        { name: 'sw', x: x, y: y + height },
-      ];
-
-      context.fillStyle = '#ffffff';
-      context.strokeStyle = '#0066ff';
-      context.lineWidth = 2;
-
-      handles.forEach(handle => {
-        context.beginPath();
-        context.arc(handle.x, handle.y, HANDLE_SIZE / 2, 0, 2 * Math.PI);
-        context.fill();
-        context.stroke();
-      });
-
-      // Draw rotation handle
-      const rotationHandleY = y - ROTATION_HANDLE_OFFSET;
-
-      // Line from top center to rotation handle
-      context.beginPath();
-      context.strokeStyle = '#0066ff';
-      context.lineWidth = 1;
-      context.moveTo(x + width / 2, y);
-      context.lineTo(x + width / 2, rotationHandleY);
-      context.stroke();
-
-      // Rotation handle circle
-      context.beginPath();
-      context.fillStyle = '#0066ff';
-      context.arc(x + width / 2, rotationHandleY, HANDLE_SIZE / 2 + 2, 0, 2 * Math.PI);
-      context.fill();
-
-      context.restore();
-    }
-  };
-
-  const redrawAllElements = (context, canvasWidth, canvasHeight, isExport = false) => {
-    if (!context) return;
-
-    elements.forEach(element => {
-      const originalGCO = context.globalCompositeOperation;
-      const displayElement = getElementDisplayPosition(element);
-
-      if (element.type === 'stroke') {
-        if (element.isEraser) {
-          context.globalCompositeOperation = 'destination-out';
-          context.strokeStyle = 'rgba(0,0,0,1)';
-        } else if (element.isHighlighter) {
-          context.globalCompositeOperation = 'multiply';
-          context.strokeStyle = element.color;
-          context.globalAlpha = 0.3;
+        break;
+      case 'marquee': {
+        const inside = expandToGroups(
+          latest.elements,
+          getElementsInRect(latest.elements, interaction.start, interaction.current).map((element) => element.id)
+        );
+        if (interaction.isAdditive) {
+          setSelection(Array.from(new Set([...selectionRef.current, ...inside])));
         } else {
-          context.globalCompositeOperation = 'source-over';
-          context.strokeStyle = element.color;
+          setSelection(inside);
         }
-        context.lineWidth = element.lineWidth;
-
-        if (element.path && element.path.length > 0) {
-          // For strokes, apply drag offset (strokes don't store a single x/y origin).
-          const { offsetX, offsetY } = getStrokeDragOffset(element, displayElement);
-
-          context.beginPath();
-          element.path.forEach((point, index) => {
-            const adjustedX = point.x + offsetX;
-            const adjustedY = point.y + offsetY;
-            if (index === 0) {
-              context.moveTo(adjustedX, adjustedY);
-            } else {
-              context.lineTo(adjustedX, adjustedY);
-            }
-          });
-          context.stroke();
-
-          if (element.isHighlighter) {
-            context.globalAlpha = 1;
-          }
-        }
-
-      } else if (element.type === 'sticky') {
-        context.globalCompositeOperation = 'source-over';
-        drawStickyNote(context, element, isExport);
-
-      } else if (['rectangle', 'circle', 'triangle', 'line', 'arrow'].includes(element.type)) {
-        context.globalCompositeOperation = 'source-over';
-
-        // Handle different shape types properly
-        if (element.type === 'rectangle') {
-          const endX = displayElement.x + element.width;
-          const endY = displayElement.y + element.height;
-          drawShape(context, element.type, displayElement.x, displayElement.y, endX, endY, {
-            strokeColor: element.strokeColor,
-            fillColor: element.fillColor,
-            lineWidth: element.lineWidth
-          });
-        } else if (element.type === 'circle') {
-          // For circles, use the stored radius and center point
-          drawShape(context, element.type, displayElement.x, displayElement.y, 0, 0, {
-            strokeColor: element.strokeColor,
-            fillColor: element.fillColor,
-            lineWidth: element.lineWidth,
-            radius: element.radius
-          });
-        } else if (element.type === 'triangle') {
-          // For triangles, use stored endX and endY with offset
-          const endX = displayElement.endX !== undefined ? displayElement.endX : element.endX;
-          const endY = displayElement.endY !== undefined ? displayElement.endY : element.endY;
-          drawShape(context, element.type, displayElement.x, displayElement.y, endX, endY, {
-            strokeColor: element.strokeColor,
-            fillColor: element.fillColor,
-            lineWidth: element.lineWidth
-          });
-        } else if (element.type === 'line' || element.type === 'arrow') {
-          // For lines and arrows, use stored endX and endY with offset
-          const endX = displayElement.endX !== undefined ? displayElement.endX : element.endX;
-          const endY = displayElement.endY !== undefined ? displayElement.endY : element.endY;
-          drawShape(context, element.type, displayElement.x, displayElement.y, endX, endY, {
-            strokeColor: element.strokeColor,
-            fillColor: element.fillColor,
-            lineWidth: element.lineWidth
-          });
-        }
-
-      } else if (element.type === 'text') {
-        context.globalCompositeOperation = 'source-over';
-        if ((editingElementId !== element.id || isExport) && element.text) {
-          drawText(context, element.text, displayElement.x, displayElement.y,
-            `${element.fontSize}px "Open Sans", Arial, sans-serif`, element.color, isExport);
-        }
-      } else if (element.type === 'image') {
-        context.globalCompositeOperation = 'source-over';
-        drawImage(context, element, isExport);
+        break;
       }
-
-      context.globalCompositeOperation = originalGCO;
-
-      // Draw selection indicators (not for export) - skip images as they have custom handles
-      if (!isExport && selectedElements.includes(element.id) && element.type !== 'image') {
-        context.save();
-        context.globalCompositeOperation = 'source-over';
-        context.strokeStyle = '#007bff';
-        context.lineWidth = 2;
-        context.setLineDash([5, 5]);
-
-        if (element.type === 'sticky') {
-          context.strokeRect(displayElement.x - 2, displayElement.y - 2,
-            STICKY_NOTE_WIDTH + 4, STICKY_NOTE_HEIGHT + 4);
-        } else if (element.type === 'text') {
-          const bounds = getTextBounds(element, displayElement, context);
-          context.strokeRect(
-            bounds.left - 2,
-            bounds.top - 2,
-            bounds.right - bounds.left + 4,
-            bounds.bottom - bounds.top + 4
+      case 'move':
+        if (interaction.hasMoved && (interaction.dx !== 0 || interaction.dy !== 0)) {
+          const { idSet, dx, dy } = interaction;
+          latest.onUpdateElements((current) =>
+            current.map((element) => (idSet.has(element.id) ? translateElement(element, dx, dy) : element))
           );
-        } else if (element.type === 'rectangle') {
-          context.strokeRect(displayElement.x - 2, displayElement.y - 2,
-            element.width + 4, element.height + 4);
-        } else if (element.type === 'circle') {
-          context.beginPath();
-          context.arc(displayElement.x, displayElement.y, element.radius + 2, 0, 2 * Math.PI);
-          context.stroke();
-        } else if (element.type === 'triangle') {
-          // Draw selection rectangle around triangle bounds
-          const endX = displayElement.endX !== undefined ? displayElement.endX : element.endX;
-          const endY = displayElement.endY !== undefined ? displayElement.endY : element.endY;
-          const minX = Math.min(displayElement.x, endX);
-          const maxX = Math.max(displayElement.x, endX);
-          const minY = Math.min(displayElement.y, endY);
-          const maxY = Math.max(displayElement.y, endY);
-          context.strokeRect(minX - 2, minY - 2, maxX - minX + 4, maxY - minY + 4);
-        } else if (element.type === 'line' || element.type === 'arrow') {
-          const endX = displayElement.endX !== undefined ? displayElement.endX : element.endX;
-          const endY = displayElement.endY !== undefined ? displayElement.endY : element.endY;
-          context.fillStyle = '#007bff';
-          context.fillRect(displayElement.x - 4, displayElement.y - 4, 8, 8);
-          context.fillRect(endX - 4, endY - 4, 8, 8);
-        } else if (element.type === 'stroke') {
-          const strokeBounds = getStrokeBounds(element, displayElement);
-          if (strokeBounds) {
-            context.strokeRect(
-              strokeBounds.left - 4,
-              strokeBounds.top - 4,
-              strokeBounds.right - strokeBounds.left + 8,
-              strokeBounds.bottom - strokeBounds.top + 8
-            );
-          }
         }
-
-        context.restore();
+        break;
+      case 'resize':
+      case 'endpoint':
+      case 'rotate': {
+        const replacement = previewRef.current?.get(interaction.element.id)?.element;
+        if (replacement) {
+          latest.onUpdateElements((current) =>
+            current.map((element) => (element.id === replacement.id ? replacement : element))
+          );
+        }
+        break;
       }
+      default:
+        break;
+    }
+  };
+
+  const handlePointerUp = (event) => {
+    touchPointsRef.current.delete(event.pointerId);
+
+    try {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Releasing capture is best-effort.
+    }
+
+    const interaction = interactionRef.current;
+
+    // After a pinch, the remaining finger must not start drawing as it lifts.
+    if (interaction?.type === 'pinch' || interaction?.type === 'released') {
+      const hasTouches = touchPointsRef.current.size > 0;
+      interactionRef.current = hasTouches ? { type: 'released' } : null;
+      if (!hasTouches) activePointerRef.current = null;
+      applyCursor();
+      return;
+    }
+
+    const active = activePointerRef.current;
+    if (!active || active.id !== event.pointerId) return;
+    activePointerRef.current = null;
+
+    if (!interaction) {
+      setIsGestureActive(false);
+      return;
+    }
+    if (event.type === 'pointercancel') {
+      cancelInteraction();
+      return;
+    }
+
+    finishInteraction(interaction);
+    interactionRef.current = null;
+    previewRef.current = null;
+    // React applies the committed change before this frame is painted, so the
+    // stroke moves from the live layer to the ink layer without a flicker.
+    invalidate('ink', 'live');
+    setIsGestureActive(false);
+    applyCursor();
+  };
+
+  /**
+   * Right-click (or a long press on a touch screen). The menu acts on what is
+   * under the pointer: an element that is not already selected becomes the
+   * selection first, while one that is part of the selection leaves it alone,
+   * so several things can be right-clicked together.
+   */
+  const handleContextMenu = (event) => {
+    event.preventDefault();
+    const latest = latestRef.current;
+    if (!latest.onContextMenu) return;
+
+    // A long press arrives part-way through a gesture. If that gesture has
+    // already done something — a stroke, a drag — it wins and no menu opens.
+    const interaction = interactionRef.current;
+    const isResting = interaction?.type === 'move' && !interaction.hasMoved;
+    const isEmptyMarquee = interaction?.type === 'marquee' && interaction.current === interaction.start;
+    if (interaction && !isResting && !isEmptyMarquee) return;
+    if (interaction) {
+      activePointerRef.current = null;
+      cancelInteraction();
+    }
+
+    rectRef.current = null;
+    const boardPoint = toBoardPoint(event.clientX, event.clientY);
+    const hit = findElementAt(latest.elements, boardPoint, toBoardDistance(HIT_TOLERANCE));
+    const selection = selectionRef.current;
+
+    let ids = selection;
+    if (hit) {
+      if (!selection.includes(hit.id)) ids = expandToGroups(latest.elements, [hit.id]);
+    } else {
+      const selectedSet = new Set(selection);
+      const bounds = unionBounds(
+        latest.elements.filter((element) => selectedSet.has(element.id)).map(getElementBounds)
+      );
+      // Empty space inside a multiple selection still belongs to it.
+      if (!bounds || selection.length < 2 || !pointInBounds(bounds, boardPoint)) ids = [];
+    }
+
+    latest.onContextMenu({
+      clientX: event.clientX,
+      clientY: event.clientY,
+      boardPoint,
+      element: hit,
+      ids
     });
   };
 
-  const redrawAll = (context) => {
-    if (!context || !context.canvas) return;
+  /* --------------------------------- effects ------------------------------- */
 
-    const rect = context.canvas.getBoundingClientRect();
-    const canvasWidth = rect.width;
-    const canvasHeight = rect.height;
-
-    // Clear and set background
-    context.save();
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.clearRect(0, 0, context.canvas.width, context.canvas.height);
-    context.restore();
-
-    context.fillStyle = '#ffffff';
-    context.fillRect(0, 0, canvasWidth, canvasHeight);
-
-    // Draw all elements
-    redrawAllElements(context, canvasWidth, canvasHeight, false);
-
-    // Draw current live stroke (pen/eraser/highlighter)
-    if (isDrawing && (selectedTool === 'pen' || selectedTool === 'eraser' || selectedTool === 'highlighter') && currentPath.length > 0) {
-      const originalGCO = context.globalCompositeOperation;
-
-      if (selectedTool === 'eraser') {
-        context.globalCompositeOperation = 'destination-out';
-        context.strokeStyle = 'rgba(0,0,0,1)';
-        context.lineWidth = lineWidth * 1.5;
-      } else if (selectedTool === 'highlighter') {
-        context.globalCompositeOperation = 'multiply';
-        context.strokeStyle = strokeColor;
-        context.lineWidth = lineWidth * 3;
-        context.globalAlpha = 0.3;
-      } else {
-        context.globalCompositeOperation = 'source-over';
-        context.strokeStyle = strokeColor;
-        context.lineWidth = lineWidth;
-      }
-
-      context.beginPath();
-      currentPath.forEach((point, index) => {
-        if (index === 0) {
-          context.moveTo(point.x, point.y);
-        } else {
-          context.lineTo(point.x, point.y);
-        }
-      });
-      context.stroke();
-
-      if (selectedTool === 'highlighter') {
-        context.globalAlpha = 1;
-      }
-
-      context.globalCompositeOperation = originalGCO;
-    }
-
-    // Draw current live shape preview
-    if (currentShape && shapeStartPoint) {
-      const livePos = mousePositionRef.current;
-      context.save();
-      context.globalCompositeOperation = 'source-over';
-      drawShape(context, currentShape, shapeStartPoint.x, shapeStartPoint.y,
-        livePos.x, livePos.y, { strokeColor, fillColor, lineWidth });
-      context.restore();
-    }
-
-    // Draw selection rectangle
-    if (selectionRect && isSelecting) {
-      context.save();
-      context.globalCompositeOperation = 'source-over';
-      context.strokeStyle = '#007bff';
-      context.lineWidth = 1;
-      context.setLineDash([5, 5]);
-      context.strokeRect(
-        selectionRect.startX, selectionRect.startY,
-        selectionRect.endX - selectionRect.startX,
-        selectionRect.endY - selectionRect.startY
-      );
-      context.restore();
-    }
-
-    // Draw remote cursors
-    if (remoteCursors) {
-      Object.entries(remoteCursors).forEach(([clientId, cursor]) => {
-        if (!cursor) return;
-        const { x, y, color } = cursor;
-        
-        context.save();
-        context.globalCompositeOperation = 'source-over';
-        
-        // Draw cursor arrow
-        context.beginPath();
-        context.fillStyle = color || '#ff0000';
-        context.strokeStyle = 'white';
-        context.lineWidth = 1;
-        context.moveTo(x, y);
-        context.lineTo(x + 15, y + 15);
-        context.lineTo(x + 5, y + 15);
-        context.lineTo(x, y + 22);
-        context.closePath();
-        context.fill();
-        context.stroke();
-        
-        context.restore();
-      });
-    }
-
-    // Draw canvas info
-    context.save();
-    context.fillStyle = '#888888';
-    context.font = '10px "Open Sans", Arial, sans-serif';
-    context.setLineDash([]);
-
-    const dimText = `${Math.round(canvasWidth)}x${Math.round(canvasHeight)}`;
-    const textWidthDim = context.measureText(dimText).width;
-    context.fillText(dimText, canvasWidth - textWidthDim - 5, canvasHeight - 15);
-
-    const livePos = mousePositionRef.current;
-    const coordText = `x: ${livePos.x}, y: ${livePos.y}`;
-    context.fillText(coordText, 5, canvasHeight - 15);
-    context.restore();
-  };
-
-  // Canvas setup and resize handling
+  // Canvas setup, sizing, wheel and keyboard input.
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
+    const wrapper = wrapperRef.current;
+    const live = liveCanvasRef.current;
+    if (!wrapper || !live) return undefined;
 
-    const context = canvas.getContext('2d');
-    contextRef.current = context;
-
-    let resizeTimeout;
-    const handleResize = () => {
-      setIsResizingCanvas(true);
-      clearTimeout(resizeTimeout);
-
-      resizeTimeout = setTimeout(() => {
-        const container = canvas.parentElement;
-        if (container && contextRef.current) {
-          // Update canvas display size
-          canvas.style.width = container.clientWidth + 'px';
-          canvas.style.height = container.clientHeight + 'px';
-
-          // Setup high-resolution canvas
-          setupHighResCanvas(canvas, contextRef.current);
-        }
-        setIsResizingCanvas(false);
-      }, 100);
+    contextsRef.current = {
+      paper: paperCanvasRef.current?.getContext('2d') ?? null,
+      ink: inkCanvasRef.current?.getContext('2d') ?? null,
+      live: live.getContext('2d')
     };
 
-    handleResize(); // Initial setup
-    window.addEventListener('resize', handleResize);
+    const resize = () => {
+      const width = wrapper.clientWidth;
+      const height = wrapper.clientHeight;
+      const dpr = window.devicePixelRatio || 1;
+      rectRef.current = null;
 
-    return () => {
-      window.removeEventListener('resize', handleResize);
-      clearTimeout(resizeTimeout);
+      const size = sizeRef.current;
+      if (size.width === width && size.height === height && size.dpr === dpr) return;
+      sizeRef.current = { width, height, dpr };
+
+      // All three layers must stay exactly the same size, or pointer
+      // coordinates and painted output drift apart.
+      [paperCanvasRef.current, inkCanvasRef.current, live].forEach((canvas) => {
+        if (!canvas) return;
+        canvas.width = Math.round(width * dpr);
+        canvas.height = Math.round(height * dpr);
+        canvas.style.width = `${width}px`;
+        canvas.style.height = `${height}px`;
+      });
+
+      const interaction = interactionRef.current;
+      if (interaction?.type === 'stroke' && interaction.isIncremental) interaction.needsFullRepaint = true;
+
+      // Resizing a canvas wipes it. Repainting now, before the browser paints,
+      // avoids a blank flash.
+      paintPaper();
+      paintInk();
+      paintLive();
     };
-  }, []);
 
-  // Redraw when state changes
-  useEffect(() => {
-    if (contextRef.current && !isResizingCanvas) {
-      redrawAll(contextRef.current);
-    }
-    // redrawAll is intentionally not listed to avoid re-registering this effect
-    // on each render because redrawAll is recreated with current draw state.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    elements, isResizingCanvas, editingElementId, selectedElements,
-    currentShape, shapeStartPoint, selectionRect, isSelecting,
-    strokeColor, fillColor, lineWidth, fontSize, stickyNoteColor,
-    currentPath, isDrawing, selectedTool, draggedElementsPositions,
-    mousePosition, remoteCursors
-  ]);
+    const invalidateRect = () => { rectRef.current = null; };
 
-  // Check if point is on an image handle (for resize/rotate)
-  const getImageHandleAtPosition = (x, y, element) => {
-    if (element.type !== 'image' || !selectedElements.includes(element.id)) return null;
+    const handleWheel = (event) => {
+      event.preventDefault();
+      const unit = event.deltaMode === 1 ? WHEEL_LINE_HEIGHT : 1;
+      const view = viewRef.current;
 
-    const displayElement = getElementDisplayPosition(element);
-    const { x: imgX, y: imgY, width, height, rotation = 0 } = { ...element, ...displayElement };
-
-    // Transform click point to image's local coordinate system
-    const centerX = imgX + width / 2;
-    const centerY = imgY + height / 2;
-    const angle = -(rotation * Math.PI) / 180;
-
-    const rotatedX = Math.cos(angle) * (x - centerX) - Math.sin(angle) * (y - centerY) + centerX;
-    const rotatedY = Math.sin(angle) * (x - centerX) + Math.cos(angle) * (y - centerY) + centerY;
-
-    // Check rotation handle
-    const rotationHandleY = imgY - ROTATION_HANDLE_OFFSET;
-    const rotationHandleX = imgX + width / 2;
-    if (Math.sqrt(Math.pow(rotatedX - rotationHandleX, 2) + Math.pow(rotatedY - rotationHandleY, 2)) <= HANDLE_SIZE) {
-      return 'rotate';
-    }
-
-    // Check corner handles
-    const handles = [
-      { name: 'nw', x: imgX, y: imgY },
-      { name: 'ne', x: imgX + width, y: imgY },
-      { name: 'se', x: imgX + width, y: imgY + height },
-      { name: 'sw', x: imgX, y: imgY + height },
-    ];
-
-    for (const handle of handles) {
-      if (Math.sqrt(Math.pow(rotatedX - handle.x, 2) + Math.pow(rotatedY - handle.y, 2)) <= HANDLE_SIZE) {
-        return handle.name;
-      }
-    }
-
-    return null;
-  };
-
-  const getElementAtPosition = (x, y) => {
-    for (let i = elements.length - 1; i >= 0; i--) {
-      const el = elements[i];
-      const displayElement = getElementDisplayPosition(el);
-      const ctx = contextRef.current;
-
-      if (el.type === 'sticky') {
-        if (x >= displayElement.x && x <= displayElement.x + STICKY_NOTE_WIDTH &&
-          y >= displayElement.y && y <= displayElement.y + STICKY_NOTE_HEIGHT) {
-          return el;
-        }
-      } else if (el.type === 'text' && ctx) {
-        const bounds = getTextBounds(el, displayElement, ctx);
-        if (
-          x >= bounds.left &&
-          x <= bounds.right &&
-          y >= bounds.top &&
-          y <= bounds.bottom
-        ) {
-          return el;
-        }
-      } else if (el.type === 'stroke') {
-        if (isPointNearStroke(x, y, el, displayElement)) {
-          return el;
-        }
-      } else if (el.type === 'rectangle') {
-        if (x >= displayElement.x && x <= displayElement.x + el.width &&
-          y >= displayElement.y && y <= displayElement.y + el.height) {
-          return el;
-        }
-      } else if (el.type === 'circle') {
-        const distance = Math.sqrt(Math.pow(x - displayElement.x, 2) + Math.pow(y - displayElement.y, 2));
-        if (distance <= el.radius) {
-          return el;
-        }
-      } else if (el.type === 'triangle') {
-        // Simple bounding box check for triangle
-        const endX = displayElement.endX !== undefined ? displayElement.endX : el.endX;
-        const endY = displayElement.endY !== undefined ? displayElement.endY : el.endY;
-        const minX = Math.min(displayElement.x, endX);
-        const maxX = Math.max(displayElement.x, endX);
-        const minY = Math.min(displayElement.y, endY);
-        const maxY = Math.max(displayElement.y, endY);
-        if (x >= minX && x <= maxX && y >= minY && y <= maxY) {
-          return el;
-        }
-      } else if (el.type === 'line' || el.type === 'arrow') {
-        const endX = displayElement.endX !== undefined ? displayElement.endX : el.endX;
-        const endY = displayElement.endY !== undefined ? displayElement.endY : el.endY;
-        const { x: x1, y: y1 } = displayElement;
-        const { lineWidth: lw } = el;
-        const lenSq = Math.pow(endX - x1, 2) + Math.pow(endY - y1, 2);
-        const effectiveLineWidth = Math.max(lw / 2 + 3, 8);
-
-        if (lenSq === 0) {
-          if (Math.sqrt(Math.pow(x - x1, 2) + Math.pow(y - y1, 2)) < effectiveLineWidth) {
-            return el;
-          }
-        } else {
-          let t = ((x - x1) * (endX - x1) + (y - y1) * (endY - y1)) / lenSq;
-          t = Math.max(0, Math.min(1, t));
-          const projX = x1 + t * (endX - x1);
-          const projY = y1 + t * (endY - y1);
-
-          if (Math.sqrt(Math.pow(x - projX, 2) + Math.pow(y - projY, 2)) < effectiveLineWidth) {
-            return el;
-          }
-        }
-      } else if (el.type === 'image') {
-        const { width, height, rotation = 0 } = el;
-        const imgX = displayElement.x;
-        const imgY = displayElement.y;
-
-        // Transform click point to image's local coordinate system (accounting for rotation)
-        const centerX = imgX + width / 2;
-        const centerY = imgY + height / 2;
-        const angle = -(rotation * Math.PI) / 180;
-
-        const rotatedX = Math.cos(angle) * (x - centerX) - Math.sin(angle) * (y - centerY) + centerX;
-        const rotatedY = Math.sin(angle) * (x - centerX) + Math.cos(angle) * (y - centerY) + centerY;
-
-        if (rotatedX >= imgX && rotatedX <= imgX + width &&
-          rotatedY >= imgY && rotatedY <= imgY + height) {
-          return el;
-        }
-      }
-    }
-    return null;
-  };
-
-  const getElementsInRect = (rect) => {
-    const { startX, startY, endX, endY } = rect;
-    const selLeft = Math.min(startX, endX);
-    const selRight = Math.max(startX, endX);
-    const selTop = Math.min(startY, endY);
-    const selBottom = Math.max(startY, endY);
-    const ctx = contextRef.current;
-
-    return elements.filter(el => {
-      const displayElement = getElementDisplayPosition(el);
-      let elLeft, elRight, elTop, elBottom;
-
-      if (el.type === 'sticky') {
-        elLeft = displayElement.x;
-        elRight = displayElement.x + STICKY_NOTE_WIDTH;
-        elTop = displayElement.y;
-        elBottom = displayElement.y + STICKY_NOTE_HEIGHT;
-      } else if (el.type === 'rectangle') {
-        elLeft = displayElement.x;
-        elRight = displayElement.x + el.width;
-        elTop = displayElement.y;
-        elBottom = displayElement.y + el.height;
-      } else if (el.type === 'circle') {
-        elLeft = displayElement.x - el.radius;
-        elRight = displayElement.x + el.radius;
-        elTop = displayElement.y - el.radius;
-        elBottom = displayElement.y + el.radius;
-      } else if (el.type === 'triangle') {
-        const endX = displayElement.endX !== undefined ? displayElement.endX : el.endX;
-        const endY = displayElement.endY !== undefined ? displayElement.endY : el.endY;
-        elLeft = Math.min(displayElement.x, endX);
-        elRight = Math.max(displayElement.x, endX);
-        elTop = Math.min(displayElement.y, endY);
-        elBottom = Math.max(displayElement.y, endY);
-      } else if (el.type === 'text' && ctx) {
-        const bounds = getTextBounds(el, displayElement, ctx);
-        elLeft = bounds.left;
-        elRight = bounds.right;
-        elTop = bounds.top;
-        elBottom = bounds.bottom;
-      } else if (el.type === 'line' || el.type === 'arrow' || el.type === 'stroke') {
-        if (el.type === 'stroke') {
-          const strokeBounds = getStrokeBounds(el, displayElement);
-          if (!strokeBounds) return false;
-          elLeft = strokeBounds.left;
-          elRight = strokeBounds.right;
-          elTop = strokeBounds.top;
-          elBottom = strokeBounds.bottom;
-        } else if (el.type === 'line' || el.type === 'arrow') {
-          const endX = displayElement.endX !== undefined ? displayElement.endX : el.endX;
-          const endY = displayElement.endY !== undefined ? displayElement.endY : el.endY;
-          elLeft = Math.min(displayElement.x, endX);
-          elRight = Math.max(displayElement.x, endX);
-          elTop = Math.min(displayElement.y, endY);
-          elBottom = Math.max(displayElement.y, endY);
-        } else {
-          return false;
-        }
-      } else if (el.type === 'image') {
-        elLeft = displayElement.x;
-        elRight = displayElement.x + el.width;
-        elTop = displayElement.y;
-        elBottom = displayElement.y + el.height;
-      } else {
-        return false;
-      }
-
-      return elLeft >= selLeft && elRight <= selRight &&
-        elTop >= selTop && elBottom <= selBottom;
-    });
-  };
-
-  const handleMouseDown = (event) => {
-    event.preventDefault();
-    const { x, y } = getMousePosition(event);
-    if (editingElementId) {
-      if (selectedTool === 'text' && onTextCanvasClickWhileEditing) {
-        onTextCanvasClickWhileEditing(x, y);
-      }
-      return;
-    }
-
-    if (selectedTool === 'pen' || selectedTool === 'eraser' || selectedTool === 'highlighter') {
-      setSelectedElements([]);
-      setIsDrawing(true);
-      currentPathRef.current = [{ x, y }];
-      scheduleVisualUpdate({ currentPath: [{ x, y }] });
-
-    } else if (selectedTool === 'select') {
-      // First check if clicking on image handles
-      for (const el of elements) {
-        if (el.type === 'image' && selectedElements.includes(el.id)) {
-          const handle = getImageHandleAtPosition(x, y, el);
-          if (handle) {
-            if (handle === 'rotate') {
-              // Start rotation
-              const centerX = el.x + el.width / 2;
-              const centerY = el.y + el.height / 2;
-              const startAngle = Math.atan2(y - centerY, x - centerX) * (180 / Math.PI);
-              setRotatingImage({
-                id: el.id,
-                startAngle,
-                startRotation: el.rotation || 0
-              });
-              draggedElementsPositionsRef.current = {};
-              scheduleVisualUpdate({ draggedElementsPositions: {} });
-              return;
-            } else {
-              // Start resizing
-              setResizingImage({
-                id: el.id,
-                handle,
-                startX: x,
-                startY: y,
-                startWidth: el.width,
-                startHeight: el.height,
-                startElX: el.x,
-                startElY: el.y,
-                aspectRatio: el.width / el.height
-              });
-              draggedElementsPositionsRef.current = {};
-              scheduleVisualUpdate({ draggedElementsPositions: {} });
-              return;
-            }
-          }
-        }
-      }
-
-      const clickedElement = getElementAtPosition(x, y);
-
-      if (clickedElement) {
-        if (event.shiftKey) {
-          setSelectedElements(prev =>
-            prev.includes(clickedElement.id)
-              ? prev.filter(id => id !== clickedElement.id)
-              : [...prev, clickedElement.id]
-          );
-        } else if (!selectedElements.includes(clickedElement.id)) {
-          setSelectedElements([clickedElement.id]);
-        }
-
-        const currentSelectedIds = selectedElements.includes(clickedElement.id)
-          ? selectedElements
-          : [clickedElement.id];
-
-        const selectedElemsData = elements
-          .filter(el => currentSelectedIds.includes(el.id))
-          .map(el => ({
-            id: el.id,
-            type: el.type,
-            x: el.x,
-            y: el.y,
-            endX: el.endX,
-            endY: el.endY,
-            width: el.width,
-            height: el.height
-          }));
-
-        setDraggingElement({
-          ids: currentSelectedIds,
-          initialMouseX: x,
-          initialMouseY: y,
-          initialPositions: selectedElemsData
-        });
-      } else {
-        setIsSelecting(true);
-        setShapeStartPoint({ x, y });
-        if (!event.shiftKey) setSelectedElements([]);
-      }
-
-    } else if (['rectangle', 'circle', 'triangle', 'line', 'arrow'].includes(selectedTool)) {
-      setSelectedElements([]);
-      setShapeStartPoint({ x, y });
-      setCurrentShape(selectedTool);
-
-    } else if (selectedTool === 'text') {
-      setSelectedElements([]);
-      const newTextId = Date.now();
-      const starterText = textListType === 'bullet'
-        ? '• '
-        : textListType === 'numbered'
-          ? '1. '
-          : '';
-      const newText = {
-        type: 'text',
-        x,
-        y,
-        text: starterText,
-        color: strokeColor,
-        fontSize,
-        id: newTextId,
-        listType: textListType || 'none'
-      };
-      onDrawingOrElementComplete(newText);
-      setTimeout(() => activateTextEditing(newText), 0);
-
-    } else if (selectedTool === 'sticky') {
-      setSelectedElements([]);
-      const newStickyId = Date.now();
-      const newSticky = {
-        type: 'sticky',
-        x: x - STICKY_NOTE_WIDTH / 2,
-        y: y - STICKY_NOTE_HEIGHT / 2,
-        text: '',
-        backgroundColor: stickyNoteColor,
-        id: newStickyId
-      };
-      onDrawingOrElementComplete(newSticky);
-      setTimeout(() => activateStickyNoteEditing(newSticky), 0);
-    }
-
-    // Double-click detection for editing
-    const clickedElementForEdit = getElementAtPosition(x, y);
-    if (clickedElementForEdit) {
-      const now = Date.now();
-      const lastClickInfo = canvasRef.current._lastClickDetails || {};
-
-      if (clickedElementForEdit.id === lastClickInfo.id && (now - lastClickInfo.time < 300)) {
-        if (clickedElementForEdit.type === 'sticky') {
-          activateStickyNoteEditing(clickedElementForEdit);
-        } else if (clickedElementForEdit.type === 'text') {
-          activateTextEditing(clickedElementForEdit);
-        }
-        canvasRef.current._lastClickDetails = {};
-        setDraggingElement(null);
-      } else {
-        canvasRef.current._lastClickDetails = { id: clickedElementForEdit.id, time: now };
-      }
-    } else {
-      canvasRef.current._lastClickDetails = {};
-    }
-  };
-
-  const handleMouseMove = (event) => {
-    event.preventDefault();
-    const { x, y } = getMousePosition(event);
-    if (editingElementId) return;
-
-    // Handle image rotation
-    if (rotatingImage) {
-      const element = elements.find(el => el.id === rotatingImage.id);
-      if (element) {
-        const centerX = element.x + element.width / 2;
-        const centerY = element.y + element.height / 2;
-        const currentAngle = Math.atan2(y - centerY, x - centerX) * (180 / Math.PI);
-        const deltaAngle = currentAngle - rotatingImage.startAngle;
-        const newRotation = (rotatingImage.startRotation + deltaAngle + 360) % 360;
-
-        const nextDraggedPositions = {
-          ...draggedElementsPositionsRef.current,
-          [rotatingImage.id]: {
-            ...draggedElementsPositionsRef.current[rotatingImage.id],
-            rotation: newRotation
-          }
-        };
-        draggedElementsPositionsRef.current = nextDraggedPositions;
-        scheduleVisualUpdate({ draggedElementsPositions: nextDraggedPositions });
-      }
-      return;
-    }
-
-    // Handle image resizing
-    if (resizingImage) {
-      const element = elements.find(el => el.id === resizingImage.id);
-      if (element) {
-        const { handle, startX, startWidth, startHeight, startElX, startElY, aspectRatio } = resizingImage;
-        let deltaX = x - startX;
-
-        let newWidth = startWidth;
-        let newHeight = startHeight;
-        let newX = startElX;
-        let newY = startElY;
-
-        // Maintain aspect ratio during resize
-        switch (handle) {
-          case 'se':
-            newWidth = Math.max(50, startWidth + deltaX);
-            newHeight = newWidth / aspectRatio;
-            break;
-          case 'sw':
-            newWidth = Math.max(50, startWidth - deltaX);
-            newHeight = newWidth / aspectRatio;
-            newX = startElX + startWidth - newWidth;
-            break;
-          case 'ne':
-            newWidth = Math.max(50, startWidth + deltaX);
-            newHeight = newWidth / aspectRatio;
-            newY = startElY + startHeight - newHeight;
-            break;
-          case 'nw':
-            newWidth = Math.max(50, startWidth - deltaX);
-            newHeight = newWidth / aspectRatio;
-            newX = startElX + startWidth - newWidth;
-            newY = startElY + startHeight - newHeight;
-            break;
-          default:
-            break;
-        }
-
-        const nextDraggedPositions = {
-          ...draggedElementsPositionsRef.current,
-          [resizingImage.id]: { x: newX, y: newY, width: newWidth, height: newHeight }
-        };
-        draggedElementsPositionsRef.current = nextDraggedPositions;
-        scheduleVisualUpdate({ draggedElementsPositions: nextDraggedPositions });
-      }
-      return;
-    }
-
-    if (isDrawing && (selectedTool === 'pen' || selectedTool === 'eraser' || selectedTool === 'highlighter')) {
-      currentPathRef.current.push({ x, y });
-      scheduleVisualUpdate({ currentPathDirty: true });
-    } else if (isSelecting && shapeStartPoint) {
-      scheduleVisualUpdate({
-        selectionRect: {
-          startX: shapeStartPoint.x,
-          startY: shapeStartPoint.y,
-          endX: x,
-          endY: y
-        }
-      });
-    } else if (draggingElement && draggingElement.ids && draggingElement.initialPositions) {
-      // Real-time dragging: Update positions as mouse moves
-      const deltaX = x - draggingElement.initialMouseX;
-      const deltaY = y - draggingElement.initialMouseY;
-
-      const newDraggedPositions = {};
-      draggingElement.initialPositions.forEach(initialPos => {
-        const element = elements.find(el => el.id === initialPos.id);
-        if (element) {
-          if (element.type === 'stroke') {
-            newDraggedPositions[initialPos.id] = {
-              deltaX,
-              deltaY
-            };
-          } else if (element.type === 'line' || element.type === 'arrow' || element.type === 'triangle') {
-            newDraggedPositions[initialPos.id] = {
-              x: initialPos.x + deltaX,
-              y: initialPos.y + deltaY,
-              endX: initialPos.endX + deltaX,
-              endY: initialPos.endY + deltaY
-            };
-          } else {
-            newDraggedPositions[initialPos.id] = {
-              x: initialPos.x + deltaX,
-              y: initialPos.y + deltaY
-            };
-          }
-        }
-      });
-
-      draggedElementsPositionsRef.current = newDraggedPositions;
-      scheduleVisualUpdate({ draggedElementsPositions: newDraggedPositions });
-    }
-  };
-
-  const handleMouseUp = (event) => {
-    event.preventDefault();
-    const { x, y } = getMousePosition(event);
-
-    // Commit image rotation
-    if (rotatingImage) {
-      const draggedPos = draggedElementsPositionsRef.current[rotatingImage.id];
-      if (draggedPos && draggedPos.rotation !== undefined) {
-        updateElementsAndHistory(prevElements =>
-          prevElements.map(el =>
-            el.id === rotatingImage.id
-              ? { ...el, rotation: draggedPos.rotation }
-              : el
-          )
-        );
-      }
-      setRotatingImage(null);
-      draggedElementsPositionsRef.current = {};
-      scheduleVisualUpdate({ draggedElementsPositions: {} });
-      return;
-    }
-
-    // Commit image resize
-    if (resizingImage) {
-      const draggedPos = draggedElementsPositionsRef.current[resizingImage.id];
-      if (draggedPos) {
-        updateElementsAndHistory(prevElements =>
-          prevElements.map(el =>
-            el.id === resizingImage.id
-              ? { ...el, x: draggedPos.x, y: draggedPos.y, width: draggedPos.width, height: draggedPos.height }
-              : el
-          )
-        );
-      }
-      setResizingImage(null);
-      draggedElementsPositionsRef.current = {};
-      scheduleVisualUpdate({ draggedElementsPositions: {} });
-      return;
-    }
-
-    if (isDrawing && (selectedTool === 'pen' || selectedTool === 'eraser' || selectedTool === 'highlighter')) {
-      setIsDrawing(false);
-      if (currentPathRef.current.length > 1) {
-        onDrawingOrElementComplete({
-          type: 'stroke',
-          color: selectedTool === 'highlighter' ? strokeColor : (selectedTool === 'pen' ? strokeColor : 'rgba(0,0,0,0)'),
-          lineWidth: selectedTool === 'eraser' ? lineWidth * 1.5 : (selectedTool === 'highlighter' ? lineWidth * 3 : lineWidth),
-          path: currentPathRef.current,
-          isEraser: selectedTool === 'eraser',
-          isHighlighter: selectedTool === 'highlighter',
-          id: Date.now()
-        });
-      }
-      currentPathRef.current = [];
-      scheduleVisualUpdate({ currentPath: [] });
-
-    } else if (draggingElement && draggingElement.ids && draggingElement.initialPositions) {
-      // Commit the dragged positions to the actual elements
-      const deltaX = x - draggingElement.initialMouseX;
-      const deltaY = y - draggingElement.initialMouseY;
-
-      updateElementsAndHistory(prevElements =>
-        prevElements.map(el => {
-          const initialPos = draggingElement.initialPositions.find(p => p.id === el.id);
-          if (initialPos) {
-            if (el.type === 'stroke' && Array.isArray(el.path)) {
-              return {
-                ...el,
-                path: el.path.map((point) => ({
-                  x: point.x + deltaX,
-                  y: point.y + deltaY
-                }))
-              };
-            }
-
-            if (el.type === 'line' || el.type === 'arrow' || el.type === 'triangle') {
-              return {
-                ...el,
-                x: initialPos.x + deltaX,
-                y: initialPos.y + deltaY,
-                endX: initialPos.endX + deltaX,
-                endY: initialPos.endY + deltaY
-              };
-            }
-            return {
-              ...el,
-              x: initialPos.x + deltaX,
-              y: initialPos.y + deltaY
-            };
-          }
-          return el;
-        })
-      );
-
-      // Clear dragging states
-      setDraggingElement(null);
-      draggedElementsPositionsRef.current = {};
-      scheduleVisualUpdate({ draggedElementsPositions: {} });
-
-    } else if (currentShape && shapeStartPoint) {
-      const distance = Math.sqrt(Math.pow(x - shapeStartPoint.x, 2) + Math.pow(y - shapeStartPoint.y, 2));
-
-      if (distance > 5) { // Minimum size threshold
-        let newElement = {
-          type: currentShape,
-          strokeColor,
-          fillColor,
-          lineWidth,
-          id: Date.now()
-        };
-
-        if (currentShape === 'rectangle') {
-          newElement = {
-            ...newElement,
-            x: Math.min(shapeStartPoint.x, x),
-            y: Math.min(shapeStartPoint.y, y),
-            width: Math.abs(x - shapeStartPoint.x),
-            height: Math.abs(y - shapeStartPoint.y)
-          };
-        } else if (currentShape === 'circle') {
-          newElement = {
-            ...newElement,
-            x: shapeStartPoint.x,
-            y: shapeStartPoint.y,
-            radius: distance
-          };
-        } else if (currentShape === 'triangle' || currentShape === 'line' || currentShape === 'arrow') {
-          newElement = {
-            ...newElement,
-            x: shapeStartPoint.x,
-            y: shapeStartPoint.y,
-            endX: x,
-            endY: y
-          };
-        }
-
-        onDrawingOrElementComplete(newElement);
-      }
-
-      setShapeStartPoint(null);
-      setCurrentShape(null);
-      scheduleVisualUpdate({ selectionRect: null });
-
-    } else if (isSelecting && selectionRect) {
-      const elementsInSelection = getElementsInRect(selectionRect);
-
-      if (elementsInSelection.length > 0) {
-        const newSelectedIds = elementsInSelection.map(el => el.id);
-        if (event.shiftKey || (event.touches && event.touches.length > 1)) {
-          setSelectedElements(prev => [...new Set([...prev, ...newSelectedIds])]);
-        } else {
-          setSelectedElements(newSelectedIds);
-        }
-      }
-
-      setIsSelecting(false);
-      setSelectionRect(null);
-      setShapeStartPoint(null);
-    }
-  };
-
-  // Cursor styling - Enhanced with dragging states
-  let canvasCursor = 'auto';
-  if (editingElementId) {
-    canvasCursor = 'text';
-  } else if (rotatingImage) {
-    canvasCursor = 'grabbing';
-  } else if (resizingImage) {
-    const handle = resizingImage.handle;
-    if (handle === 'nw' || handle === 'se') canvasCursor = 'nwse-resize';
-    else if (handle === 'ne' || handle === 'sw') canvasCursor = 'nesw-resize';
-  } else if (selectedTool === 'pen') {
-    canvasCursor = 'crosshair';
-  } else if (selectedTool === 'eraser') {
-    canvasCursor = `url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 20 20'><circle cx='10' cy='10' r='8' fill='white' stroke='black' stroke-width='2'/></svg>") 10 10, auto`;
-  } else if (selectedTool === 'sticky') {
-    canvasCursor = 'cell';
-  } else if (selectedTool === 'select') {
-    if (draggingElement) {
-      canvasCursor = 'grabbing';
-    } else {
-      canvasCursor = 'default';
-    }
-  } else if (selectedTool === 'line') {
-    canvasCursor = PRECISE_LINE_CURSOR;
-  } else if (['rectangle', 'circle', 'triangle', 'arrow', 'text'].includes(selectedTool)) {
-    canvasCursor = 'crosshair';
-  }
-
-  // Keyboard shortcuts
-  useEffect(() => {
-    const handleKeyDown = (event) => {
-      if (document.activeElement &&
-        (document.activeElement.tagName === 'TEXTAREA' ||
-          document.activeElement.tagName === 'INPUT')) {
+      // Ctrl/Cmd + wheel zooms; a trackpad pinch arrives as the same event.
+      if (event.ctrlKey || event.metaKey) {
+        const delta = clamp(event.deltaY * unit, -MAX_WHEEL_ZOOM_DELTA, MAX_WHEEL_ZOOM_DELTA);
+        zoomAt(toCanvasPoint(event.clientX, event.clientY), view.scale * Math.exp(-delta * WHEEL_ZOOM_SENSITIVITY));
         return;
       }
 
-      if ((event.key === 'Delete' || event.key === 'Backspace') &&
-        selectedElements.length > 0 && !editingElementId) {
-        event.preventDefault();
-        updateElementsAndHistory(prevElements =>
-          prevElements.filter(el => !selectedElements.includes(el.id))
-        );
-        setSelectedElements([]);
-      }
+      const isHorizontal = event.shiftKey && event.deltaX === 0;
+      const dx = (isHorizontal ? event.deltaY : event.deltaX) * unit;
+      const dy = (isHorizontal ? 0 : event.deltaY) * unit;
+      setView({ scale: view.scale, x: view.x - dx, y: view.y - dy });
     };
 
+    // Safari reports a trackpad pinch as gesture events rather than ctrl+wheel.
+    let gestureStartScale = 1;
+    const handleGestureStart = (event) => {
+      event.preventDefault();
+      gestureStartScale = viewRef.current.scale;
+    };
+    const handleGestureChange = (event) => {
+      event.preventDefault();
+      zoomAt(toCanvasPoint(event.clientX, event.clientY), gestureStartScale * event.scale);
+    };
+
+    // Hold Space to pan with any tool, as in most drawing software.
+    const handleKeyDown = (event) => {
+      if (event.code !== 'Space') return;
+      if (isTypingTarget(event.target) || isControlTarget(document.activeElement)) return;
+      event.preventDefault();
+      if (isSpaceHeldRef.current) return;
+      isSpaceHeldRef.current = true;
+      applyCursor();
+    };
+    const releaseSpace = () => {
+      if (!isSpaceHeldRef.current) return;
+      isSpaceHeldRef.current = false;
+      applyCursor();
+    };
+    const handleKeyUp = (event) => {
+      if (event.code === 'Space') releaseSpace();
+    };
+
+    resize();
+
+    // The board changes size without the window doing so — the toolbar wraps
+    // onto a second row — so a window listener alone is not enough.
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(resize) : null;
+    observer?.observe(wrapper);
+
+    window.addEventListener('resize', resize);
+    window.addEventListener('scroll', invalidateRect, true);
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedElements, editingElementId, updateElementsAndHistory]);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', releaseSpace);
+    live.addEventListener('wheel', handleWheel, { passive: false });
+    live.addEventListener('gesturestart', handleGestureStart);
+    live.addEventListener('gesturechange', handleGestureChange);
+
+    // Text measured before the web font arrived was measured in the fallback.
+    let isMounted = true;
+    document.fonts?.ready?.then(() => {
+      if (!isMounted) return;
+      resetMeasurements();
+      resetRenderCaches();
+      invalidate('ink', 'live');
+    });
+
+    return () => {
+      isMounted = false;
+      observer?.disconnect();
+      window.removeEventListener('resize', resize);
+      window.removeEventListener('scroll', invalidateRect, true);
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', releaseSpace);
+      live.removeEventListener('wheel', handleWheel);
+      live.removeEventListener('gesturestart', handleGestureStart);
+      live.removeEventListener('gesturechange', handleGestureChange);
+      if (frameRef.current !== null) {
+        cancelAnimationFrame(frameRef.current);
+        frameRef.current = null;
+      }
+    };
+    // The paint functions read everything from refs, so this effect never needs
+    // to re-run for them.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [invalidate, setView, zoomAt, applyCursor]);
+
+  // Each page remembers where you were looking at it.
+  useLayoutEffect(() => {
+    const previousPage = currentPageRef.current;
+    if (previousPage === pageId) return;
+
+    viewsByPageRef.current.set(previousPage, viewRef.current);
+    currentPageRef.current = pageId;
+    cancelInteraction();
+    setSelection([]);
+    laserTrailRef.current = [];
+    setView(viewsByPageRef.current.get(pageId) || DEFAULT_VIEW);
+  }, [pageId, cancelInteraction, setSelection, setView]);
+
+  useLayoutEffect(() => {
+    // Drop selected ids whose elements are gone (undo, delete, page change).
+    const selection = selectionRef.current;
+    if (selection.length > 0) {
+      const present = new Set(elements.map((element) => element.id));
+      const remaining = selection.filter((id) => present.has(id));
+      if (remaining.length !== selection.length) setSelection(remaining);
+    }
+    invalidate('ink', 'live');
+  }, [elements, editingElementId, invalidate, setSelection]);
+
+  useLayoutEffect(() => {
+    invalidate('paper');
+  }, [boardBackground, invalidate]);
+
+  useLayoutEffect(() => {
+    invalidate('live');
+  }, [remoteCursors, invalidate]);
+
+  useEffect(() => {
+    // A selection only means something to the select tool.
+    if (selectedTool !== 'select') setSelection([]);
+    if (interactionRef.current) cancelInteraction();
+    hoverCursorRef.current = null;
+    // Switching away from the laser clears its trail immediately rather than
+    // leaving it to fade over the next tool's first stroke.
+    if (selectedTool !== 'laser' && laserTrailRef.current.length > 0) {
+      laserTrailRef.current = [];
+      invalidate('live');
+    }
+    applyCursor();
+  }, [selectedTool, setSelection, cancelInteraction, invalidate, applyCursor]);
+
+  useEffect(() => {
+    applyCursor();
+  }, [lineWidth, zoomPercent, applyCursor]);
+
+  useImperativeHandle(ref, () => ({
+    getSelectedIds: () => selectionRef.current,
+    setSelection,
+    clearSelection: () => setSelection([]),
+    // Eraser strokes are invisible, so there is nothing of them to select.
+    selectAll: () => setSelection(
+      latestRef.current.elements.filter((element) => !element.isEraser).map((element) => element.id)
+    ),
+    /** Board coordinates of the middle of the visible area. */
+    getViewCenter: () => {
+      const { width, height } = sizeRef.current;
+      const view = viewRef.current;
+      return { x: (width / 2 - view.x) / view.scale, y: (height / 2 - view.y) / view.scale };
+    },
+    /** Where a board point currently sits in the browser window. */
+    boardToClient: (point) => {
+      rectRef.current = null;
+      const rect = getRect();
+      const view = viewRef.current;
+      return { x: rect.left + point.x * view.scale + view.x, y: rect.top + point.y * view.scale + view.y };
+    },
+    /** Where a board point sits relative to the board's own top-left corner. */
+    boardToLocal: (point) => {
+      const view = viewRef.current;
+      return { x: point.x * view.scale + view.x, y: point.y * view.scale + view.y };
+    },
+    /** The board point under a position in the browser window. */
+    clientToBoard: (point) => {
+      rectRef.current = null;
+      return toBoardPoint(point.x, point.y);
+    },
+    getScale: () => viewRef.current.scale,
+    zoomIn,
+    zoomOut,
+    resetView,
+    fitToContent
+    // The coordinate helpers only read refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [setSelection, zoomIn, zoomOut, resetView, fitToContent]);
+
+  const isHintVisible = elements.length === 0 && !isGestureActive && !editingElementId;
 
   return (
-    <div className="canvas-wrapper">
+    <div className="canvas-wrapper" ref={wrapperRef}>
+      <canvas ref={paperCanvasRef} className="board-layer" aria-hidden="true" />
+      <canvas ref={inkCanvasRef} className="board-layer" aria-hidden="true" />
+      {/* Sits above the board and receives all pointer input, so the layers
+          below are never touched directly during a gesture. */}
       <canvas
-        ref={canvasRef}
-        id="main-canvas"
-        style={{ cursor: canvasCursor }}
-        onMouseDown={handleMouseDown}
-        onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
-        onMouseLeave={(event) => {
-          if (isDrawing || draggingElement || isSelecting || currentShape) {
-            handleMouseUp({
-              preventDefault: () => { },
-              clientX: mousePositionRef.current.x + (canvasRef.current?.getBoundingClientRect().left || 0),
-              clientY: mousePositionRef.current.y + (canvasRef.current?.getBoundingClientRect().top || 0),
-              touches: event.touches
-            });
-          }
-        }}
-        onTouchStart={handleMouseDown}
-        onTouchMove={handleMouseMove}
-        onTouchEnd={handleMouseUp}
+        ref={liveCanvasRef}
+        className="board-layer board-layer-live"
+        aria-label="Whiteboard drawing area"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        // Keeps keyboard focus where it is (the text box being typed in) and
+        // stops the middle button starting the browser's own autoscroll.
+        onMouseDown={(event) => event.preventDefault()}
+        onContextMenu={handleContextMenu}
+      />
+      {isHintVisible && <BoardHint />}
+      <ZoomControls
+        zoomPercent={zoomPercent}
+        canZoomIn={zoomPercent < MAX_ZOOM * 100}
+        canZoomOut={zoomPercent > MIN_ZOOM * 100}
+        onZoomIn={zoomIn}
+        onZoomOut={zoomOut}
+        onReset={resetView}
+        onFit={fitToContent}
       />
     </div>
   );
 });
 
-export default Canvas;
+export default React.memo(Canvas);

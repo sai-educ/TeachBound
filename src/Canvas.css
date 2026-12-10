@@ -99,16 +99,30 @@
 
 /* --------------------------------- zoom ---------------------------------- */
 
-.zoom-controls {
+/* The bottom-right corner: the zoom controls, with the readouts stacked on
+   top of them. Stacking them here means neither needs to know the other's
+   size. */
+.board-corner {
   position: absolute;
   right: calc(14px + env(safe-area-inset-right, 0px));
   bottom: calc(14px + env(safe-area-inset-bottom, 0px));
   z-index: var(--z-board-ui);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  /* Only the controls take input; drawing passes through the space around
+     them. */
+  pointer-events: none;
+}
+
+.zoom-controls {
+  pointer-events: auto;
 }
 
 @media (max-width: 640px) {
   /* The page controls take the bottom edge on a phone; zoom sits above them. */
-  .zoom-controls {
+  .board-corner {
     bottom: calc(68px + env(safe-area-inset-bottom, 0px));
   }
 

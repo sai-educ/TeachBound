@@ -5,7 +5,7 @@
 
 import React from 'react';
 import {
-  Check, FilePlus2, FolderOpen, Save, Printer, Keyboard, ExternalLink, Monitor, Sun, Moon
+  Check, FilePlus2, FolderOpen, Save, Printer, Keyboard, ExternalLink, Monitor, Sun, Moon, Scaling, Gauge
 } from 'lucide-react';
 import { BOARD_BACKGROUNDS } from '../boardBackgrounds';
 import { TOOLBAR_DISPLAY_MODES, THEMES } from '../preferences';
@@ -35,6 +35,19 @@ const Segmented = ({ label, options, value, onChange, icons }) => (
       </button>
     ))}
   </div>
+);
+
+/** A menu row that switches one of the board's readouts on or off. */
+const ReadoutToggle = ({ icon, label, hint, isOn, onChange }) => (
+  <MenuItem
+    icon={icon}
+    label={label}
+    hint={hint}
+    isSelected={isOn}
+    trailing={isOn ? <Check size={15} /> : null}
+    onClick={() => onChange(!isOn)}
+    aria-pressed={isOn}
+  />
 );
 
 export const ShapeMenu = ({ selectedTool, shapeIcons, onSelect }) => (
@@ -117,6 +130,22 @@ export const SettingsMenu = ({ preferences, onPreferencesChange, onShowShortcuts
         onChange={(theme) => onPreferencesChange({ theme })}
       />
       <p className="menu-note">The board itself always stays white, like paper.</p>
+
+      <p className="menu-heading">Show on the board</p>
+      <ReadoutToggle
+        icon={<Scaling size={16} />}
+        label="Board size"
+        hint="Width × height of the area on screen"
+        isOn={preferences.isBoardSizeVisible}
+        onChange={(isBoardSizeVisible) => onPreferencesChange({ isBoardSizeVisible })}
+      />
+      <ReadoutToggle
+        icon={<Gauge size={16} />}
+        label="Frames per second"
+        hint="How smoothly the page is drawing"
+        isOn={preferences.isFpsVisible}
+        onChange={(isFpsVisible) => onPreferencesChange({ isFpsVisible })}
+      />
 
       <hr className="menu-divider" />
       <MenuItem

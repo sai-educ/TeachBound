@@ -786,6 +786,8 @@ function App() {
           pageId={page.id}
           editingElementId={draft ? draft.id : null}
           remoteCursors={collab.remoteCursors}
+          isBoardSizeVisible={preferences.isBoardSizeVisible}
+          isFpsVisible={preferences.isFpsVisible}
           onAddElement={handleAddElement}
           onUpdateElements={applyElements}
           onEditElement={handleEditElement}

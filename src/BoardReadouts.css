@@ -1,0 +1,39 @@
+/* src/BoardReadouts.css */
+
+/* Sits above the zoom controls in the board's bottom-right corner (see
+   .board-corner in Canvas.css, which does the stacking). */
+.board-readouts {
+  gap: 0;
+  min-height: 28px;
+  padding: 0 4px;
+  border-radius: var(--tb-radius);
+  box-shadow: var(--tb-shadow-sm);
+  color: var(--tb-text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+  /* Something to read, not to press: drawing passes straight through it. */
+  pointer-events: none;
+}
+
+.board-readout {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 0 8px;
+}
+
+/* Wide enough for two digits, so the pill does not twitch as the rate changes. */
+.board-readout-fps {
+  min-width: 2ch;
+  text-align: right;
+}
+
+.board-readout-unit {
+  color: var(--tb-text-faint);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}

@@ -19,16 +19,23 @@ export const THEMES = [
 
 export const DEFAULT_PREFERENCES = {
   toolbarDisplayMode: 'icons-text',
-  theme: 'system'
+  theme: 'system',
+  // The readouts above the zoom controls (see BoardReadouts.js).
+  isBoardSizeVisible: true,
+  isFpsVisible: false
 };
 
 const isOneOf = (options, id) => options.some((option) => option.id === id);
+
+const booleanOr = (value, fallback) => (typeof value === 'boolean' ? value : fallback);
 
 const normalize = (raw) => ({
   toolbarDisplayMode: isOneOf(TOOLBAR_DISPLAY_MODES, raw?.toolbarDisplayMode)
     ? raw.toolbarDisplayMode
     : DEFAULT_PREFERENCES.toolbarDisplayMode,
-  theme: isOneOf(THEMES, raw?.theme) ? raw.theme : DEFAULT_PREFERENCES.theme
+  theme: isOneOf(THEMES, raw?.theme) ? raw.theme : DEFAULT_PREFERENCES.theme,
+  isBoardSizeVisible: booleanOr(raw?.isBoardSizeVisible, DEFAULT_PREFERENCES.isBoardSizeVisible),
+  isFpsVisible: booleanOr(raw?.isFpsVisible, DEFAULT_PREFERENCES.isFpsVisible)
 });
 
 export const loadPreferences = () => {

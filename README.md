@@ -122,7 +122,7 @@ First choose **Select** (`V`). Then:
 | To do this | Do this |
 | --- | --- |
 | Select one thing | Click it |
-| Select several things | Hold **Shift** and click each one, or drag a box around them on an empty part of the board |
+| Select several things | Hold **Shift** and click each one, or start on an empty part of the board and drag a box over them. Everything the box touches is selected, and is outlined as you drag |
 | Move | Drag the selection |
 | Move a tiny amount | Press the arrow keys. Hold **Shift** for bigger steps |
 | Resize | Drag a corner handle. Hold **Shift** to keep the shape's proportions |
@@ -166,7 +166,7 @@ The sun in this picture is nine separate pieces: a circle and eight lines. Once 
 
 **To group:**
 
-1. Select two or more things. Hold **Shift** and click each one, or drag a box around them.
+1. Select two or more things. Hold **Shift** and click each one, or drag a box over them.
 2. Right-click and choose **Group**. You can also press **Ctrl/⌘ + G**, or use the **Group** button in the options row.
 
 **After that:**

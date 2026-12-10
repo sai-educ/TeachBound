@@ -390,21 +390,106 @@ export const findElementAt = (elements, point, tolerance) => {
   return null;
 };
 
+/* ------------------------------ area selection ---------------------------- */
+
+const boundsContain = (outer, inner) =>
+  inner.left >= outer.left && inner.right <= outer.right &&
+  inner.top >= outer.top && inner.bottom <= outer.bottom;
+
+/** Whether any part of the segment lies inside the bounds (Liang-Barsky clipping). */
+const segmentTouchesBounds = (start, end, bounds) => {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  // For each side: how fast the segment heads out through it, and the room it starts with.
+  const sides = [
+    [-dx, start.x - bounds.left],
+    [dx, bounds.right - start.x],
+    [-dy, start.y - bounds.top],
+    [dy, bounds.bottom - start.y]
+  ];
+
+  let enter = 0;
+  let exit = 1;
+  for (let index = 0; index < sides.length; index += 1) {
+    const [speed, room] = sides[index];
+    if (speed === 0) {
+      if (room < 0) return false;
+    } else if (speed < 0) {
+      enter = Math.max(enter, room / speed);
+    } else {
+      exit = Math.min(exit, room / speed);
+    }
+    if (enter > exit) return false;
+  }
+  return true;
+};
+
+const pathTouchesBounds = (points, bounds, isClosed = false) => {
+  if (points.length === 1) return pointInBounds(bounds, points[0]);
+  const segmentCount = isClosed ? points.length : points.length - 1;
+  for (let index = 0; index < segmentCount; index += 1) {
+    if (segmentTouchesBounds(points[index], points[(index + 1) % points.length], bounds)) return true;
+  }
+  return false;
+};
+
+const circleTouchesBounds = (element, area) => {
+  const nearest = {
+    x: Math.max(area.left, Math.min(area.right, element.x)),
+    y: Math.max(area.top, Math.min(area.bottom, element.y))
+  };
+  if (distance(element, nearest) > element.radius) return false;
+  if (isFilled(element)) return true;
+  // The outline is missed only when the whole area sits inside the ring.
+  return rectangleCorners(area).some((corner) => distance(element, corner) >= element.radius);
+};
+
 /**
- * Elements lying entirely inside the rectangle between two corners. Eraser
+ * Whether any of the element shows inside `area`. This follows the same rule
+ * as a click: an unfilled shape is only "there" along its outline, so a box
+ * dragged out inside an empty frame does not pick the frame up.
+ */
+const elementTouchesArea = (element, area) => {
+  const bounds = getElementBounds(element);
+  if (!bounds || !boundsIntersect(bounds, area)) return false;
+  if (boundsContain(area, bounds)) return true;
+
+  const areaCorner = { x: area.left, y: area.top };
+  const inkArea = expandBounds(area, (element.lineWidth || 0) / 2);
+
+  switch (element.type) {
+    case 'stroke':
+      return pathTouchesBounds(element.path, inkArea);
+    case 'line':
+    case 'arrow':
+      return segmentTouchesBounds(element, { x: element.endX, y: element.endY }, inkArea);
+    case 'rectangle':
+      return isFilled(element) || pathTouchesBounds(rectangleCorners(bounds), inkArea, true);
+    case 'circle':
+      return circleTouchesBounds(element, area);
+    case 'triangle': {
+      const corners = trianglePoints(element);
+      if (pathTouchesBounds(corners, inkArea, true)) return true;
+      // No edge is touched, so the area is either wholly inside or wholly outside.
+      return isFilled(element) && isInsideTriangle(areaCorner, corners);
+    }
+    case 'image':
+      // A turned picture fills less than its upright bounds.
+      return pathTouchesBounds(imageCorners(element), area, true) || hitTestElement(element, areaCorner, 0);
+    default:
+      // Notes and text are solid boxes.
+      return true;
+  }
+};
+
+/**
+ * Elements the rectangle between two corners touches, however slightly. Eraser
  * strokes are left out for the same reason a click passes through them.
  */
 export const getElementsInRect = (elements, cornerA, cornerB) => {
   const area = boundsOfPoints([cornerA, cornerB]);
-  return elements.filter((element) => {
-    if (element.type === 'stroke' && element.isEraser) return false;
-    const bounds = getElementBounds(element);
-    return (
-      Boolean(bounds) &&
-      bounds.left >= area.left && bounds.right <= area.right &&
-      bounds.top >= area.top && bounds.bottom <= area.bottom
-    );
-  });
+  return elements.filter((element) =>
+    !(element.type === 'stroke' && element.isEraser) && elementTouchesArea(element, area));
 };
 
 /* -------------------------------- transforms ------------------------------ */

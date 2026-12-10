@@ -125,10 +125,26 @@
   .board-corner {
     bottom: calc(68px + env(safe-area-inset-bottom, 0px));
   }
+}
 
-  /* The toolbar has no room for the name and tagline on a phone. */
+/* The toolbar has no room for the name and tagline on a phone, either way up. */
+@media (max-width: 640px), (max-height: 500px) {
   .board-hint-brand {
     display: block;
+  }
+}
+
+/* Touch controls are taller, so zoom needs more room to clear the page bar. */
+@media (max-width: 640px) and (pointer: coarse) {
+  .board-corner {
+    bottom: calc(76px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* Keyboard shortcuts are no help on a device that has no keyboard. */
+@media (hover: none) and (pointer: coarse) {
+  .board-hint-keys {
+    display: none;
   }
 }
 

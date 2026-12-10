@@ -11,38 +11,49 @@ import {
   STICKY_FONT_SIZE, STICKY_LINE_HEIGHT, STICKY_PADDING, STICKY_TEXT_COLOR
 } from './canvas/renderElements';
 import { listStarter, nextListMarker } from './board/textLists';
+import { IS_TOUCH_FIRST } from './ui/platform';
 import './TextEditor.css';
 
 const MIN_TEXT_EDITOR_WIDTH = 140;
 
-const textBoxStyle = (draft) => {
-  const lineHeight = draft.fontSize * TEXT_LINE_HEIGHT;
-  const { width, height } = measureTextBlock({ text: draft.text, fontSize: draft.fontSize });
+// A phone zooms the whole page in when a field with text smaller than this
+// takes focus, and leaves it zoomed. On touch devices small text is laid out
+// at this size and the box scaled back down by the same amount, so it looks
+// the same as everywhere else and the page stays put.
+const MIN_TOUCH_FONT_SIZE = 16;
+const enlargement = (fontSize) => (IS_TOUCH_FIRST ? Math.max(1, MIN_TOUCH_FONT_SIZE / fontSize) : 1);
+
+const textBoxStyle = (draft, factor) => {
+  const fontSize = draft.fontSize * factor;
+  const lineHeight = fontSize * TEXT_LINE_HEIGHT;
+  const { width, height } = measureTextBlock({ text: draft.text, fontSize });
   return {
-    offset: domTextOffset(draft.fontSize, lineHeight),
+    offset: domTextOffset(fontSize, lineHeight),
     style: {
       // Room for the caret and the next character before the box grows.
-      width: Math.max(MIN_TEXT_EDITOR_WIDTH, width + draft.fontSize * 2),
+      width: Math.max(MIN_TEXT_EDITOR_WIDTH * factor, width + fontSize * 2),
       height: height + lineHeight * 0.25,
       color: draft.color,
-      fontSize: draft.fontSize,
+      fontSize,
       lineHeight: `${lineHeight}px`
     }
   };
 };
 
-const stickyBoxStyle = (draft) => {
-  const lineHeight = STICKY_FONT_SIZE * STICKY_LINE_HEIGHT;
-  const leading = (lineHeight - STICKY_FONT_SIZE) / 2;
-  const firstLine = STICKY_PADDING + leading + domTextOffset(STICKY_FONT_SIZE, lineHeight);
+const stickyBoxStyle = (draft, factor) => {
+  const fontSize = STICKY_FONT_SIZE * factor;
+  const padding = STICKY_PADDING * factor;
+  const lineHeight = fontSize * STICKY_LINE_HEIGHT;
+  const leading = (lineHeight - fontSize) / 2;
+  const firstLine = padding + leading + domTextOffset(fontSize, lineHeight);
   return {
     offset: 0,
     style: {
-      width: draft.width,
-      height: draft.height,
-      padding: `${Math.max(0, firstLine)}px ${STICKY_PADDING}px ${STICKY_PADDING}px`,
+      width: draft.width * factor,
+      height: draft.height * factor,
+      padding: `${Math.max(0, firstLine)}px ${padding}px ${padding}px`,
       color: STICKY_TEXT_COLOR,
-      fontSize: STICKY_FONT_SIZE,
+      fontSize,
       lineHeight: `${lineHeight}px`
     }
   };
@@ -89,7 +100,11 @@ const TextEditor = ({ draft, position, scale, onChange, onCommit, onCancel }) =>
     }
     if (event.key !== 'Enter') return;
 
-    if (!event.shiftKey || event.metaKey || event.ctrlKey) {
+    // An on-screen keyboard has no Shift+Enter, so there Return starts a new
+    // line, as it does in every other app on the device, and tapping the board
+    // finishes. Ctrl/Cmd+Enter finishes everywhere.
+    const startsNewLine = (event.shiftKey || IS_TOUCH_FIRST) && !event.metaKey && !event.ctrlKey;
+    if (!startsNewLine) {
       event.preventDefault();
       onCommit();
       return;
@@ -100,7 +115,8 @@ const TextEditor = ({ draft, position, scale, onChange, onCommit, onCancel }) =>
     }
   };
 
-  const { offset, style } = isSticky ? stickyBoxStyle(draft) : textBoxStyle(draft);
+  const factor = enlargement(isSticky ? STICKY_FONT_SIZE : draft.fontSize);
+  const { offset, style } = isSticky ? stickyBoxStyle(draft, factor) : textBoxStyle(draft, factor);
 
   return (
     <textarea
@@ -110,7 +126,7 @@ const TextEditor = ({ draft, position, scale, onChange, onCommit, onCancel }) =>
         ...style,
         left: position.x,
         top: position.y,
-        transform: `scale(${scale}) translateY(${offset}px)`
+        transform: `scale(${scale / factor}) translateY(${offset}px)`
       }}
       value={draft.text}
       onChange={(event) => onChange(event.target.value)}

@@ -232,9 +232,21 @@ const Canvas = forwardRef((props, ref) => {
     }
   };
 
+  /**
+   * What a box being dragged out selects: everything it touches, added to the
+   * selection it began with when Shift is held.
+   */
+  const getMarqueeSelection = (marquee) => {
+    const { elements } = latestRef.current;
+    const touched = expandToGroups(
+      elements,
+      getElementsInRect(elements, marquee.start, marquee.current).map((element) => element.id)
+    );
+    return marquee.isAdditive ? Array.from(new Set([...selectionRef.current, ...touched])) : touched;
+  };
+
   /** Selected elements paired with any in-flight drag, for the outline. */
-  const getSelectionItems = () => {
-    const selected = selectionRef.current;
+  const getSelectionItems = (selected = selectionRef.current) => {
     if (selected.length === 0) return [];
     const selectedSet = new Set(selected);
     const preview = previewRef.current;
@@ -281,9 +293,13 @@ const Canvas = forwardRef((props, ref) => {
     }
 
     setScreenTransform(context);
-    drawSelectionChrome(context, getSelectionItems(), view);
     if (interaction?.type === 'marquee') {
+      // Outline what the box would select as it is dragged, so letting go
+      // never comes as a surprise.
+      drawSelectionChrome(context, getSelectionItems(getMarqueeSelection(interaction)), view, { showHandles: false });
       drawMarquee(context, interaction.start, interaction.current, view);
+    } else {
+      drawSelectionChrome(context, getSelectionItems(), view);
     }
     drawRemoteCursors(context, latestRef.current.remoteCursors, view);
 
@@ -965,18 +981,9 @@ const Canvas = forwardRef((props, ref) => {
           latest.onAddElement({ ...interaction.element, id: createElementId() });
         }
         break;
-      case 'marquee': {
-        const inside = expandToGroups(
-          latest.elements,
-          getElementsInRect(latest.elements, interaction.start, interaction.current).map((element) => element.id)
-        );
-        if (interaction.isAdditive) {
-          setSelection(Array.from(new Set([...selectionRef.current, ...inside])));
-        } else {
-          setSelection(inside);
-        }
+      case 'marquee':
+        setSelection(getMarqueeSelection(interaction));
         break;
-      }
       case 'move':
         if (interaction.hasMoved && (interaction.dx !== 0 || interaction.dy !== 0)) {
           const { idSet, dx, dy } = interaction;

@@ -32,7 +32,9 @@ import {
   paintPressurePieces, applyStrokeStyle, resetRenderCaches, ROTATE_HANDLE_OFFSET
 } from './canvas/renderElements';
 import ZoomControls from './ZoomControls';
+import BoardReadouts from './BoardReadouts';
 import BoardHint from './BoardHint';
+import useListeners from './hooks/useListeners';
 
 const MIN_ZOOM = 0.2;
 const MAX_ZOOM = 5;
@@ -95,7 +97,8 @@ const isControlTarget = (node) =>
 
 const Canvas = forwardRef((props, ref) => {
   const {
-    selectedTool, lineWidth, elements, boardBackground, pageId, editingElementId, remoteCursors
+    selectedTool, lineWidth, elements, boardBackground, pageId, editingElementId, remoteCursors,
+    isBoardSizeVisible, isFpsVisible
   } = props;
 
   const wrapperRef = useRef(null);
@@ -136,6 +139,15 @@ const Canvas = forwardRef((props, ref) => {
 
   const [zoomPercent, setZoomPercent] = useState(100);
   const [isGestureActive, setIsGestureActive] = useState(false);
+
+  // The readouts follow the view without the board re-rendering: they are told
+  // when it changes and read the refs for themselves.
+  const [subscribeToView, notifyViewListeners] = useListeners();
+  const getViewport = useCallback(() => ({
+    width: sizeRef.current.width,
+    height: sizeRef.current.height,
+    scale: viewRef.current.scale
+  }), []);
 
   useLayoutEffect(() => {
     latestRef.current = props;
@@ -308,8 +320,9 @@ const Canvas = forwardRef((props, ref) => {
     invalidate('paper', 'ink', 'live');
     const percent = Math.round(scale * 100);
     setZoomPercent((previous) => (previous === percent ? previous : percent));
+    notifyViewListeners();
     latestRef.current.onViewChange?.();
-  }, [invalidate]);
+  }, [invalidate, notifyViewListeners]);
 
   /** Zoom while keeping the board point under `canvasPoint` where it is. */
   const zoomAt = useCallback((canvasPoint, nextScale) => {
@@ -1123,6 +1136,7 @@ const Canvas = forwardRef((props, ref) => {
       paintPaper();
       paintInk();
       paintLive();
+      notifyViewListeners();
     };
 
     const invalidateRect = () => { rectRef.current = null; };
@@ -1332,15 +1346,23 @@ const Canvas = forwardRef((props, ref) => {
         onContextMenu={handleContextMenu}
       />
       {isHintVisible && <BoardHint />}
-      <ZoomControls
-        zoomPercent={zoomPercent}
-        canZoomIn={zoomPercent < MAX_ZOOM * 100}
-        canZoomOut={zoomPercent > MIN_ZOOM * 100}
-        onZoomIn={zoomIn}
-        onZoomOut={zoomOut}
-        onReset={resetView}
-        onFit={fitToContent}
-      />
+      <div className="board-corner">
+        <BoardReadouts
+          isSizeVisible={isBoardSizeVisible}
+          isFpsVisible={isFpsVisible}
+          subscribeToView={subscribeToView}
+          getViewport={getViewport}
+        />
+        <ZoomControls
+          zoomPercent={zoomPercent}
+          canZoomIn={zoomPercent < MAX_ZOOM * 100}
+          canZoomOut={zoomPercent > MIN_ZOOM * 100}
+          onZoomIn={zoomIn}
+          onZoomOut={zoomOut}
+          onReset={resetView}
+          onFit={fitToContent}
+        />
+      </div>
     </div>
   );
 });

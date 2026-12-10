@@ -141,9 +141,10 @@ the pointer; everything else is small and single-purpose.
 | Text editing | `src/TextEditor.js` | Textarea overlay for text and sticky notes |
 | Pages | `src/PageBar.js` | Page navigation, add/duplicate/delete |
 | Zoom | `src/ZoomControls.js` | Zoom buttons and fit-to-screen |
+| Board readouts | `src/BoardReadouts.js` | Visible board size and FPS counter, stacked above the zoom controls; maths in `src/canvas/readouts.js` |
 | Shortcuts sheet | `src/ShortcutsDialog.js` | The `?` dialog |
 | Shared UI | `src/ui/` | `Popover`, `ContextMenu`, `MenuItem`, `Toast`, `keepFocus`, `platform` |
-| Preferences | `src/preferences.js` | Toolbar display mode and theme, persisted |
+| Preferences | `src/preferences.js` | Toolbar display mode, theme and which readouts show, persisted |
 | Hooks | `src/hooks/` | `useBoardPersistence`, `useBoardClipboard`, `useKeyboardShortcuts`, `useCollabSync` |
 | Collaboration hook | `src/hooks/useCollaboration.js` | Wires React state to the Yjs document; join/leave |
 | Room codes | `src/roomCode.js` | Speakable codes (`swift-otter-42`) + validation |

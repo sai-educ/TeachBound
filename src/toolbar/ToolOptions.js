@@ -14,6 +14,7 @@ import {
   STROKE_COLORS, FILL_COLORS, STICKY_NOTE_COLORS, LINE_WIDTHS, FONT_SIZES, TEXT_LIST_TYPES,
   TOOL_OPTIONS, TOOL_HINTS
 } from './toolConfig';
+import { IS_TOUCH_FIRST } from '../ui/platform';
 
 const LIST_ICONS = {
   none: <AlignLeft size={15} />,
@@ -209,7 +210,9 @@ const SelectionOptions = ({ selection, values, handlers }) => (
   </>
 );
 
-const EDITING_HINT = 'Enter finishes, Shift+Enter starts a new line, Esc cancels.';
+const EDITING_HINT = IS_TOUCH_FIRST
+  ? 'Return starts a new line. Tap the board to finish.'
+  : 'Enter finishes, Shift+Enter starts a new line, Esc cancels.';
 
 const ToolOptions = ({ context, isEditing = false, values, selection, hasClipboard, saveStatus, handlers }) => {
   const options = TOOL_OPTIONS[context] || [];

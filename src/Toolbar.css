@@ -478,8 +478,10 @@
 
 /* Phones: the tools become one row you swipe sideways, so the toolbar never
    takes more than a strip off the top of a small screen. Menus are drawn
-   outside the bar, so nothing they contain can be cut off by the scrolling. */
-@media (max-width: 640px) {
+   outside the bar, so nothing they contain can be cut off by the scrolling.
+   A phone on its side is wide but very short, and gets the same single row:
+   wrapped onto three, the toolbar would leave a third of the screen to draw on. */
+@media (max-width: 640px), (max-height: 500px) {
   /* The name and tagline move onto the empty board, where there is room. */
   .brand-text {
     display: none;
@@ -529,8 +531,8 @@
 /* Fingers need bigger targets than a mouse pointer does. */
 @media (pointer: coarse) {
   .tool-button {
-    min-width: 42px;
-    height: 42px;
+    min-width: 44px;
+    height: 44px;
   }
 
   .top-bar[data-display='icons-text'] .tool-button {
@@ -538,12 +540,39 @@
   }
 
   .swatch {
-    width: 28px;
-    height: 28px;
+    width: 32px;
+    height: 32px;
+  }
+
+  .swatch-row {
+    gap: 12px;
   }
 
   .chip {
-    min-width: 36px;
-    height: 34px;
+    position: relative;
+    min-width: 40px;
+    height: 36px;
+  }
+
+  .chip-row {
+    gap: 8px;
+  }
+
+  /* Swatches and chips stay compact to look at, so the options row keeps its
+     height; the area that takes the tap reaches 44px around each of them. */
+  .swatch::before,
+  .chip::before {
+    content: '';
+    position: absolute;
+    inset: -7px;
+  }
+
+  .chip::before {
+    inset: -5px -3px;
+  }
+
+  /* Lets the custom colour's tap area reach past its circle like the rest. */
+  .swatch-custom {
+    overflow: visible;
   }
 }

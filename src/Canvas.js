@@ -52,6 +52,13 @@ const HIT_TOLERANCE = 6;
 const MOUSE_HANDLE_RADIUS = 10;
 const TOUCH_HANDLE_RADIUS = 18;
 const DRAG_THRESHOLD = 3;
+// A fingertip is less exact than a mouse pointer and shifts a little between
+// touching the glass and lifting off it, so a tap gets more room on both counts.
+const TOUCH_HIT_TOLERANCE = 14;
+const TOUCH_DRAG_THRESHOLD = 8;
+// A finger or stylus held still this long asks for the menu, as a right-click
+// does. iOS never sends `contextmenu` for it, so the board times it itself.
+const LONG_PRESS_MS = 500;
 const MIN_SHAPE_SIZE = 5;
 // Stylus input arrives at up to 240Hz; samples closer than this add repaint
 // cost without adding visible detail.
@@ -80,7 +87,9 @@ const LASER_CURSOR = `url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org
 const RESIZE_CURSORS = { nw: 'nwse-resize', se: 'nwse-resize', ne: 'nesw-resize', sw: 'nesw-resize' };
 
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
-const roundCoordinate = (value) => Math.round(value * COORDINATE_PRECISION) / COORDINATE_PRECISION;
+const hitToleranceFor = (event) => (event.pointerType === 'touch' ? TOUCH_HIT_TOLERANCE : HIT_TOLERANCE);
+const dragThresholdFor = (event) => (event.pointerType === 'touch' ? TOUCH_DRAG_THRESHOLD : DRAG_THRESHOLD);
+const roundCoordinate =(value) => Math.round(value * COORDINATE_PRECISION) / COORDINATE_PRECISION;
 
 /** A circle the size of the eraser, so you can see what a stroke will remove. */
 const eraserCursor = (diameter) => {
@@ -133,6 +142,8 @@ const Canvas = forwardRef((props, ref) => {
   // pointer) and stops a two-finger gesture from drawing two strokes.
   const activePointerRef = useRef(null);
   const touchPointsRef = useRef(new Map());
+  // The press being timed for a long press: where it started and its timer.
+  const longPressRef = useRef(null);
 
   const dirtyRef = useRef({ paper: false, ink: false, live: false });
   const frameRef = useRef(null);
@@ -598,7 +609,7 @@ const Canvas = forwardRef((props, ref) => {
       }
     }
 
-    const hit = findElementAt(latest.elements, boardPoint, toBoardDistance(HIT_TOLERANCE));
+    const hit = findElementAt(latest.elements, boardPoint, toBoardDistance(hitToleranceFor(event)));
     if (hit) {
       const isEditable = hit.type === 'sticky' || hit.type === 'text';
       if (isEditable && isDoubleClick(hit)) {
@@ -754,6 +765,9 @@ const Canvas = forwardRef((props, ref) => {
   };
 
   const handlePointerDown = (event) => {
+    // A new press, or a second finger, ends any long press being timed.
+    cancelLongPress();
+
     // Right-click is not a drawing gesture.
     if (event.pointerType === 'mouse' && event.button === 2) return;
 
@@ -802,6 +816,10 @@ const Canvas = forwardRef((props, ref) => {
       beginToolInteraction(event, boardPoint);
     }
 
+    // Only a press that has not started anything else can become a long press.
+    const begun = interactionRef.current?.type;
+    if (event.pointerType !== 'mouse' && (begun === 'move' || begun === 'marquee')) beginLongPress(event);
+
     if (latest.elements.length === 0) setIsGestureActive(true);
     applyCursor();
   };
@@ -845,7 +863,7 @@ const Canvas = forwardRef((props, ref) => {
 
     // Ignore the jitter of an ordinary click so selecting something never
     // nudges it by a pixel.
-    if (!interaction.hasMoved && Math.hypot(dx, dy) < toBoardDistance(DRAG_THRESHOLD)) return;
+    if (!interaction.hasMoved && Math.hypot(dx, dy) < toBoardDistance(dragThresholdFor(event))) return;
 
     const spacing = event.altKey ? 0 : getSnapSpacing(latestRef.current.boardBackground);
     if (spacing > 0) {
@@ -882,6 +900,11 @@ const Canvas = forwardRef((props, ref) => {
     // Ignore stray pointers (resting palm, second finger) while one is driving.
     const active = activePointerRef.current;
     if (active && active.id !== event.pointerId) return;
+
+    const press = longPressRef.current;
+    if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) >= TOUCH_DRAG_THRESHOLD) {
+      cancelLongPress();
+    }
 
     const boardPoint = toBoardPoint(event.clientX, event.clientY);
     emitCursor(boardPoint);
@@ -1003,6 +1026,7 @@ const Canvas = forwardRef((props, ref) => {
 
   const handlePointerUp = (event) => {
     touchPointsRef.current.delete(event.pointerId);
+    cancelLongPress();
 
     try {
       if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
@@ -1054,8 +1078,15 @@ const Canvas = forwardRef((props, ref) => {
    */
   const handleContextMenu = (event) => {
     event.preventDefault();
-    const latest = latestRef.current;
-    if (!latest.onContextMenu) return;
+    if (!latestRef.current.onContextMenu) return;
+
+    // Android sends this for a long press as well. It is the press already
+    // being timed, so it opens the menu now, or has opened it already.
+    const press = longPressRef.current;
+    if (press) {
+      if (!press.hasFired) finishLongPress();
+      return;
+    }
 
     // A long press arrives part-way through a gesture. If that gesture has
     // already done something — a stroke, a drag — it wins and no menu opens.
@@ -1068,9 +1099,14 @@ const Canvas = forwardRef((props, ref) => {
       cancelInteraction();
     }
 
+    openContextMenu(event.clientX, event.clientY, HIT_TOLERANCE);
+  };
+
+  const openContextMenu = (clientX, clientY, tolerance) => {
+    const latest = latestRef.current;
     rectRef.current = null;
-    const boardPoint = toBoardPoint(event.clientX, event.clientY);
-    const hit = findElementAt(latest.elements, boardPoint, toBoardDistance(HIT_TOLERANCE));
+    const boardPoint = toBoardPoint(clientX, clientY);
+    const hit = findElementAt(latest.elements, boardPoint, toBoardDistance(tolerance));
     const selection = selectionRef.current;
 
     let ids = selection;
@@ -1085,13 +1121,44 @@ const Canvas = forwardRef((props, ref) => {
       if (!bounds || selection.length < 2 || !pointInBounds(bounds, boardPoint)) ids = [];
     }
 
-    latest.onContextMenu({
-      clientX: event.clientX,
-      clientY: event.clientY,
-      boardPoint,
-      element: hit,
-      ids
-    });
+    latest.onContextMenu?.({ clientX, clientY, boardPoint, element: hit, ids });
+  };
+
+  const cancelLongPress = () => {
+    if (!longPressRef.current) return;
+    clearTimeout(longPressRef.current.timer);
+    longPressRef.current = null;
+  };
+
+  /** The press being timed was held still for long enough: open the menu. */
+  const finishLongPress = () => {
+    const press = longPressRef.current;
+    if (!press || press.hasFired) return;
+    clearTimeout(press.timer);
+
+    const interaction = interactionRef.current;
+    const isHeldStill = interaction?.type === 'marquee' || (interaction?.type === 'move' && !interaction.hasMoved);
+    if (!isHeldStill) {
+      longPressRef.current = null;
+      return;
+    }
+
+    // Kept until the finger lifts, so the browser's own long-press event, where
+    // it has one, is recognised as this same press and not a second request.
+    longPressRef.current = { ...press, hasFired: true };
+    activePointerRef.current = null;
+    cancelInteraction();
+    openContextMenu(press.x, press.y, press.tolerance);
+  };
+
+  const beginLongPress = (event) => {
+    longPressRef.current = {
+      x: event.clientX,
+      y: event.clientY,
+      tolerance: hitToleranceFor(event),
+      hasFired: false,
+      timer: setTimeout(finishLongPress, LONG_PRESS_MS)
+    };
   };
 
   /* --------------------------------- effects ------------------------------- */
@@ -1224,6 +1291,7 @@ const Canvas = forwardRef((props, ref) => {
       live.removeEventListener('wheel', handleWheel);
       live.removeEventListener('gesturestart', handleGestureStart);
       live.removeEventListener('gesturechange', handleGestureChange);
+      clearTimeout(longPressRef.current?.timer);
       if (frameRef.current !== null) {
         cancelAnimationFrame(frameRef.current);
         frameRef.current = null;

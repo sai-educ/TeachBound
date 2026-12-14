@@ -410,6 +410,60 @@
   font-size: 13px;
 }
 
+/* --------------------------------- touch --------------------------------- */
+
+/* Fingers need bigger targets than a mouse pointer does. */
+@media (pointer: coarse) {
+  .menu-item,
+  .context-menu .menu-item {
+    min-height: 44px;
+  }
+
+  .segmented-option {
+    min-height: 40px;
+  }
+
+  /* The colours move under their label, where there is room to space them. */
+  .menu-swatches {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+  }
+
+  .menu-swatches-row {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .menu-swatches .swatch {
+    width: 30px;
+    height: 30px;
+  }
+
+  .menu-swatches .swatch::before {
+    inset: -8px -6px;
+  }
+
+  .toast-action,
+  .toast-close {
+    height: 40px;
+  }
+
+  .toast-action {
+    padding: 0 16px;
+  }
+
+  .toast-close {
+    width: 40px;
+  }
+
+  .dialog-close {
+    width: 44px;
+    height: 44px;
+  }
+}
+
 @keyframes dialog-fade {
   from { opacity: 0; }
   to { opacity: 1; }

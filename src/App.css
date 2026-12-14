@@ -17,6 +17,10 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
+  /* `clip` cannot be scrolled at all. With `hidden`, typing past the edge of
+     the board (or an on-screen keyboard revealing the caret) scrolls this box
+     and leaves the whole board shifted. `hidden` stays for older browsers. */
+  overflow: clip;
   isolation: isolate;
 }
 
@@ -110,7 +114,9 @@
   font-weight: 500;
 }
 
-@media (max-width: 760px) {
+/* Hidden wherever it would run under the page bar: a tablet held upright is
+   too narrow for both, and touch controls are wider still. */
+@media (max-width: 900px), (pointer: coarse) and (max-width: 1020px) {
   .board-credit {
     display: none;
   }

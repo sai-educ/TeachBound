@@ -96,6 +96,10 @@ html, body, #root {
   /* Stop iOS/Android rubber-band scroll from dragging the whole board when a
      stroke runs past the edge of the canvas. */
   overscroll-behavior: none;
+
+  /* Two quick taps on a button (undo, undo) must not zoom the page. Scrolling
+     a row of tools and pinch-zooming the page for reading still work. */
+  touch-action: manipulation;
 }
 
 body {
@@ -178,6 +182,10 @@ kbd {
   border-radius: var(--tb-radius-lg);
   background: var(--tb-surface-raised);
   box-shadow: var(--tb-shadow-md);
+  /* A finger resting on a control must not select its label. */
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .pill-button {
@@ -226,8 +234,8 @@ kbd {
 
 @media (pointer: coarse) {
   .pill-button {
-    min-width: 40px;
-    height: 40px;
+    min-width: 44px;
+    height: 44px;
   }
 }
 
